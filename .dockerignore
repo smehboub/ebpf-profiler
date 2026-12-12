@@ -1,0 +1,7 @@
+.git/
+_work/
+.build/
+bin/
+dist/
+test/
+*.log

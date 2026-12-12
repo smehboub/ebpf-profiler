@@ -1,0 +1,469 @@
+diff --git a/exporter/exporterhelper/xexporterhelper/profiles.go b/exporter/exporterhelper/xexporterhelper/profiles.go
+index 747e8cf..7a62f25 100644
+--- a/exporter/exporterhelper/xexporterhelper/profiles.go
++++ b/exporter/exporterhelper/xexporterhelper/profiles.go
+@@ -49,6 +49,10 @@ var (
+ type profilesRequest struct {
+ 	pd         pprofile.Profiles
+ 	cachedSize int
++	// merger dedups dictionary entries of every request merged into this one.
++	// It is built lazily on the first merge and dropped after a split, which
++	// mutates the underlying profiles; the next merge rebuilds it.
++	merger *pprofile.Merger
+ }
+ 
+ func newProfilesRequest(pd pprofile.Profiles) Request {
+diff --git a/exporter/exporterhelper/xexporterhelper/profiles_batch.go b/exporter/exporterhelper/xexporterhelper/profiles_batch.go
+index 9e9f8dd..0022c3f 100644
+--- a/exporter/exporterhelper/xexporterhelper/profiles_batch.go
++++ b/exporter/exporterhelper/xexporterhelper/profiles_batch.go
+@@ -51,7 +51,13 @@ func (req *profilesRequest) mergeTo(dst *profilesRequest, sz sizer.ProfilesSizer
+ 		dst.setCachedSize(dst.size(sz) + req.size(sz))
+ 		req.setCachedSize(0)
+ 	}
+-	return req.pd.MergeTo(dst.pd)
++	// The batch request merges every incoming request into the same
++	// destination, so keep one Merger for its lifetime instead of reindexing
++	// the destination dictionary on each merge.
++	if dst.merger == nil {
++		dst.merger = pprofile.NewMerger(dst.pd)
++	}
++	return dst.merger.Merge(req.pd)
+ }
+ 
+ func (req *profilesRequest) split(maxSize int, sz sizer.ProfilesSizer) ([]Request, error) {
+@@ -73,6 +79,10 @@ func (req *profilesRequest) split(maxSize int, sz sizer.ProfilesSizer) ([]Reques
+ 			res = append(res, newProfilesRequest(pd))
+ 		}
+ 	}
++	// Extraction moved profiles out of this request, so the merge index no
++	// longer describes its contents. Drop it; the next merge rebuilds it
++	// against the shrunk batch.
++	req.merger = nil
+ 	// Splitting can leave nothing to export once oversized profiles and sample-less resources are gone.
+ 	if req.pd.SampleCount() > 0 {
+ 		res = append(res, req)
+diff --git a/exporter/exporterhelper/xexporterhelper/profiles_batch_test.go b/exporter/exporterhelper/xexporterhelper/profiles_batch_test.go
+index df2be9b..bcbfc25 100644
+--- a/exporter/exporterhelper/xexporterhelper/profiles_batch_test.go
++++ b/exporter/exporterhelper/xexporterhelper/profiles_batch_test.go
+@@ -324,6 +324,41 @@ func TestMergeSplitManySmallProfiles(t *testing.T) {
+ 	assert.Len(t, merged, 2)
+ }
+ 
++func TestMergeSplitManySmallProfilesDedupsAcrossSplits(t *testing.T) {
++	// Identical requests merged into one batch must dedup their dictionaries
++	// down to a single copy while every sample accumulates, and a split must
++	// not corrupt the merge index the batch keeps reusing afterwards.
++	batch := newProfilesRequest(testdata.GenerateProfiles(10)).(*profilesRequest)
++	for range 99 {
++		res, err := batch.MergeSplit(context.Background(), 0, exporterhelper.RequestSizerTypeItems, newProfilesRequest(testdata.GenerateProfiles(10)))
++		require.NoError(t, err)
++		require.Len(t, res, 1)
++		batch = res[0].(*profilesRequest)
++	}
++	assert.Equal(t, 1000, batch.pd.SampleCount())
++	assert.Equal(t, 2, batch.pd.Dictionary().StringTable().Len(),
++		"identical dictionaries must dedup to one copy")
++	assert.Equal(t, 3, batch.pd.Dictionary().AttributeTable().Len())
++
++	// Split off three full requests; the remainder keeps serving as the batch.
++	res, err := batch.MergeSplit(context.Background(), 250, exporterhelper.RequestSizerTypeItems, nil)
++	require.NoError(t, err)
++	require.Len(t, res, 4)
++	for i, r := range res {
++		assert.Equal(t, 250, r.ItemsCount(), i)
++	}
++	batch = res[len(res)-1].(*profilesRequest)
++
++	// Merging after the split must still dedup against the shrunk batch.
++	res, err = batch.MergeSplit(context.Background(), 250, exporterhelper.RequestSizerTypeItems, newProfilesRequest(testdata.GenerateProfiles(10)))
++	require.NoError(t, err)
++	require.Len(t, res, 2)
++	assert.Equal(t, 250, res[0].ItemsCount())
++	batch = res[1].(*profilesRequest)
++	assert.Equal(t, 10, batch.pd.SampleCount())
++	assert.Equal(t, 2, batch.pd.Dictionary().StringTable().Len())
++}
++
+ func BenchmarkSplittingBasedOnByteSizeManySmallProfiles(b *testing.B) {
+ 	limit := profilesMarshaler.ProfilesSize(testdata.GenerateProfiles(11000))
+ 	// All requests merge into a single batch.
+diff --git a/pdata/pprofile/dictionary_merge_index.go b/pdata/pprofile/dictionary_merge_index.go
+index 7b8c25b..0bbd547 100644
+--- a/pdata/pprofile/dictionary_merge_index.go
++++ b/pdata/pprofile/dictionary_merge_index.go
+@@ -447,6 +447,28 @@ func (memo *indexMemo) set(i, v int32) {
+ 	memo.dense[i] = v
+ }
+ 
++// reset clears all source-to-destination index mappings so the memo can be
++// reused for another source dictionary.
++func (memo *indexMemo) reset() {
++	if memo.sparse {
++		clear(memo.m)
++		return
++	}
++	for i := range memo.dense {
++		memo.dense[i] = -1
++	}
++}
++
++// resetSource clears per-source translation memos while preserving the
++// destination dictionary deduplication tables.
++func (mi *mergeIndex) resetSource() {
++	mi.attributeIdx.reset()
++	mi.functionIdx.reset()
++	mi.mappingIdx.reset()
++	mi.locationIdx.reset()
++	mi.stackIdx.reset()
++}
++
+ // attribute returns the destination index of source attribute i. On first use
+ // it copies the attribute, with its own references translated, into dst.
+ func (mi *mergeIndex) attribute(src, dst ProfilesDictionary, i int32) (int32, error) {
+diff --git a/pdata/pprofile/profiles.go b/pdata/pprofile/profiles.go
+index 5ba816f..6a4a24c 100644
+--- a/pdata/pprofile/profiles.go
++++ b/pdata/pprofile/profiles.go
+@@ -40,10 +40,17 @@ func (ms Profiles) SampleCount() int {
+ // switchDictionary updates the Profiles, switching its indices from one
+ // dictionary to another.
+ func (ms Profiles) switchDictionary(src, dst ProfilesDictionary) error {
++	return ms.switchDictionaryWithIndex(src, dst, newMergeIndex(dst))
++}
++
++// switchDictionaryWithIndex behaves like switchDictionary but dedups through
++// the caller-provided index instead of building one over dst, so repeated
++// merges into the same destination can keep reusing it.
++func (ms Profiles) switchDictionaryWithIndex(src, dst ProfilesDictionary, mi *mergeIndex) error {
+ 	if err := validateDictionary(src); err != nil {
+ 		return err
+ 	}
+-	mi := newMergeIndex(dst)
++	mi.resetSource()
+ 
+ 	for i, v := range ms.ResourceProfiles().All() {
+ 		if err := v.switchDictionary(src, dst, mi); err != nil {
+diff --git a/pdata/pprofile/profiles_merge.go b/pdata/pprofile/profiles_merge.go
+index 3502667..0cd3769 100644
+--- a/pdata/pprofile/profiles_merge.go
++++ b/pdata/pprofile/profiles_merge.go
+@@ -3,28 +3,18 @@
+ 
+ package pprofile // import "go.opentelemetry.io/collector/pdata/pprofile"
+ 
+-import "go.opentelemetry.io/collector/pdata/internal/otlp"
+-
+ // MergeTo merges the current Profiles into dest, updating the destination
+ // dictionary as needed and appending the resource profiles.
+ // The source Profiles is consumed and marked read-only after this operation.
++//
++// MergeTo indexes the destination dictionary from scratch on every call. To
++// merge many Profiles into the same destination (for example when assembling
++// an exporter batch), use a Merger so the index is built only once.
+ func (ms Profiles) MergeTo(dest Profiles) error {
+ 	ms.getState().AssertMutable()
+ 	dest.getState().AssertMutable()
+ 	if ms.getOrig() == dest.getOrig() {
+ 		return nil
+ 	}
+-
+-	// The merge keeps index 0 of every table as "not set" and never copies the
+-	// zero entries of the source, so an empty destination must hold its own.
+-	otlp.EnsureProfilesDictionaryZeroEntries(&dest.getOrig().Dictionary)
+-
+-	if err := ms.switchDictionary(ms.Dictionary(), dest.Dictionary()); err != nil {
+-		return err
+-	}
+-
+-	ms.ResourceProfiles().MoveAndAppendTo(dest.ResourceProfiles())
+-	ms.MarkReadOnly()
+-
+-	return nil
++	return NewMerger(dest).Merge(ms)
+ }
+diff --git a/pdata/pprofile/profiles_merger.go b/pdata/pprofile/profiles_merger.go
+new file mode 100644
+index 0000000..579e8b9
+--- /dev/null
++++ b/pdata/pprofile/profiles_merger.go
+@@ -0,0 +1,58 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package pprofile // import "go.opentelemetry.io/collector/pdata/pprofile"
++
++import "go.opentelemetry.io/collector/pdata/internal/otlp"
++
++// Merger merges Profiles into a single destination Profiles while keeping the
++// dictionary dedup index alive across merges. Profiles.MergeTo rebuilds that
++// index over the whole destination dictionary on every call, so assembling a
++// batch out of many small requests is quadratic in the batch size; a Merger
++// builds the index once and each Merge then costs proportionally to the
++// source only.
++//
++// The Merger owns the destination for its lifetime: mutating dest or its
++// dictionary outside Merge leaves the index stale and can append duplicate
++// dictionary entries. If the destination is changed by any other path, drop
++// the Merger and build a new one.
++//
++// Experimental: this API is at an early stage of development and may change
++// without backward compatibility notice.
++type Merger struct {
++	dest Profiles
++	mi   *mergeIndex
++}
++
++// NewMerger returns a Merger that merges Profiles into dest, ensuring dest's
++// dictionary holds the required index-0 zero entries and indexing it up front.
++func NewMerger(dest Profiles) *Merger {
++	dest.getState().AssertMutable()
++	// The merge keeps index 0 of every table as "not set" and never copies the
++	// zero entries of the source, so an empty destination must hold its own.
++	otlp.EnsureProfilesDictionaryZeroEntries(&dest.getOrig().Dictionary)
++	return &Merger{
++		dest: dest,
++		mi:   newMergeIndex(dest.Dictionary()),
++	}
++}
++
++// Merge merges src into the destination, updating the destination dictionary
++// as needed and appending the resource profiles. The source is consumed and
++// marked read-only after this operation, mirroring Profiles.MergeTo.
++func (m *Merger) Merge(src Profiles) error {
++	src.getState().AssertMutable()
++	m.dest.getState().AssertMutable()
++	if src.getOrig() == m.dest.getOrig() {
++		return nil
++	}
++
++	if err := src.switchDictionaryWithIndex(src.Dictionary(), m.dest.Dictionary(), m.mi); err != nil {
++		return err
++	}
++
++	src.ResourceProfiles().MoveAndAppendTo(m.dest.ResourceProfiles())
++	src.MarkReadOnly()
++
++	return nil
++}
+diff --git a/pdata/pprofile/profiles_merger_test.go b/pdata/pprofile/profiles_merger_test.go
+new file mode 100644
+index 0000000..09358cb
+--- /dev/null
++++ b/pdata/pprofile/profiles_merger_test.go
+@@ -0,0 +1,214 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package pprofile
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// TestMergerMatchesSequentialMergeTo merges the same batch of profiles
++// sequentially through MergeTo and through a single Merger and requires both
++// paths to produce byte-identical destinations.
++func TestMergerMatchesSequentialMergeTo(t *testing.T) {
++	const batch = 8
++
++	sizes := realisticSizes(0.1)
++	build := func() []Profiles {
++		srcs := make([]Profiles, batch)
++		for i := range srcs {
++			srcs[i] = NewProfiles()
++			fillRealisticProfile(srcs[i].Dictionary(), sizes, 0.6, i)
++			rp := srcs[i].ResourceProfiles().AppendEmpty()
++			sp := rp.ScopeProfiles().AppendEmpty()
++			p := sp.Profiles().AppendEmpty()
++			p.Samples().AppendEmpty().SetStackIndex(1)
++		}
++		return srcs
++	}
++
++	dstMergeTo := NewProfiles()
++	for _, src := range build() {
++		require.NoError(t, src.MergeTo(dstMergeTo))
++	}
++
++	dstMerger := NewProfiles()
++	m := NewMerger(dstMerger)
++	for _, src := range build() {
++		require.NoError(t, m.Merge(src))
++	}
++
++	marshaler := &ProtoMarshaler{}
++	want, err := marshaler.MarshalProfiles(dstMergeTo)
++	require.NoError(t, err)
++	got, err := marshaler.MarshalProfiles(dstMerger)
++	require.NoError(t, err)
++	assert.Equal(t, want, got, "Merger output must be identical to sequential MergeTo")
++}
++
++// TestMergerDedupsAcrossMerges verifies that dictionary entries shared by
++// every merged profile end up stored exactly once in the destination.
++func TestMergerDedupsAcrossMerges(t *testing.T) {
++	const batch = 5
++
++	sizes := realisticSizes(0.1)
++	dst := NewProfiles()
++	m := NewMerger(dst)
++	for i := range batch {
++		src := NewProfiles()
++		fillRealisticProfile(src.Dictionary(), sizes, 0.9, i)
++		rp := src.ResourceProfiles().AppendEmpty()
++		sp := rp.ScopeProfiles().AppendEmpty()
++		p := sp.Profiles().AppendEmpty()
++		p.Samples().AppendEmpty().SetStackIndex(1)
++		require.NoError(t, m.Merge(src))
++	}
++
++	assert.Equal(t, batch, dst.ResourceProfiles().Len())
++	assertNoDuplicateDictEntries(t, dst.Dictionary())
++}
++
++func TestMergerSelfMerge(t *testing.T) {
++	profiles := NewProfiles()
++	profiles.Dictionary().StringTable().Append("", "test")
++	profiles.ResourceProfiles().AppendEmpty()
++
++	m := NewMerger(profiles)
++	require.NoError(t, m.Merge(profiles))
++
++	assert.Equal(t, 2, profiles.Dictionary().StringTable().Len())
++	assert.Equal(t, 1, profiles.ResourceProfiles().Len())
++}
++
++func TestMergerSourceMarkedReadOnly(t *testing.T) {
++	src := newConformantProfiles()
++	dst := newConformantProfiles()
++
++	m := NewMerger(dst)
++	require.NoError(t, m.Merge(src))
++	assert.True(t, src.IsReadOnly(), "source must be marked read-only after merge")
++}
++
++// TestMergerErrorPropagation requires a failed switch to surface through
++// Merge and to leave the destination's resource profiles untouched.
++func TestMergerErrorPropagation(t *testing.T) {
++	src := newConformantProfiles()
++	src.Dictionary().StackTable().AppendEmpty().LocationIndices().Append(99)
++	dst := newConformantProfiles()
++
++	m := NewMerger(dst)
++	err := m.Merge(src)
++	require.ErrorContains(t, err, "invalid location index")
++	assert.Equal(t, 0, dst.ResourceProfiles().Len(),
++		"destination must be left untouched on error")
++}
++
++// TestMergerKeepsIndexAcrossGrownDestination merges into an already-merged
++// destination to prove the index tracks dictionary growth: entries appended
++// by earlier merges must still dedup against later sources.
++func TestMergerKeepsIndexAcrossGrownDestination(t *testing.T) {
++	build := func(profileID string) Profiles {
++		p := newConformantProfiles()
++		p.Dictionary().StringTable().Append("shared-fn")
++		p.Dictionary().StringTable().Append(profileID)
++		fn := p.Dictionary().FunctionTable().AppendEmpty()
++		fn.SetNameStrindex(1)
++		fn.SetFilenameStrindex(2)
++		loc := p.Dictionary().LocationTable().AppendEmpty()
++		ln := loc.Lines().AppendEmpty()
++		ln.SetFunctionIndex(1)
++		stk := p.Dictionary().StackTable().AppendEmpty()
++		stk.LocationIndices().Append(1)
++		rp := p.ResourceProfiles().AppendEmpty()
++		sp := rp.ScopeProfiles().AppendEmpty()
++		prof := sp.Profiles().AppendEmpty()
++		s := prof.Samples().AppendEmpty()
++		s.SetStackIndex(1)
++		return p
++	}
++
++	dst := newConformantProfiles()
++	m := NewMerger(dst)
++	require.NoError(t, m.Merge(build("first")))
++	require.NoError(t, m.Merge(build("second")))
++
++	// "shared-fn" appears in both sources and must be stored once; the two
++	// profileID strings append. Empty string + shared + 2 ids = 4 strings.
++	assert.Equal(t, 4, dst.Dictionary().StringTable().Len())
++	// The stack and its location are identical across sources modulo the
++	// filename string, so only the functions differ.
++	assertNoDuplicateDictEntries(t, dst.Dictionary())
++	assert.Equal(t, 2, dst.ResourceProfiles().Len())
++}
++
++// TestMergerResetsSourceMemosBetweenEqualSizedSources ensures per-source
++// indexMemos are reset between Merge calls so two distinct sources with
++// identical table lengths resolve to their own entries instead of aliasing.
++func TestMergerResetsSourceMemosBetweenEqualSizedSources(t *testing.T) {
++	dst := NewProfiles()
++	m := NewMerger(dst)
++
++	require.NoError(t, m.Merge(newChainProfiles("alpha-")))
++	require.NoError(t, m.Merge(newChainProfiles("beta-")))
++	require.NoError(t, m.Merge(newChainProfiles("alpha-")))
++
++	assert.Equal(t, 3, dst.ResourceProfiles().Len())
++	assertChain(t, dst.Dictionary(), dst.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0), "alpha-")
++	assertChain(t, dst.Dictionary(), dst.ResourceProfiles().At(1).ScopeProfiles().At(0).Profiles().At(0), "beta-")
++	assertChain(t, dst.Dictionary(), dst.ResourceProfiles().At(2).ScopeProfiles().At(0).Profiles().At(0), "alpha-")
++	assertNoDuplicateDictEntries(t, dst.Dictionary())
++}
++
++// BenchmarkMergerManySmallProfiles mirrors BenchmarkDictionaryMerge but keeps
++// one Merger for the whole flush, which is the access pattern the exporter
++// batcher needs. Run next to BenchmarkDictionaryMergeManySmallProfiles to see
++// the quadratic term disappear.
++func BenchmarkMergerManySmallProfiles(b *testing.B) {
++	benchmarkManySmallProfiles(b, true)
++}
++
++// BenchmarkDictionaryMergeManySmallProfiles is the MergeTo baseline for
++// BenchmarkMergerManySmallProfiles: merging N small profiles one by one into
++// a single destination reindexes the destination on every call.
++func BenchmarkDictionaryMergeManySmallProfiles(b *testing.B) {
++	benchmarkManySmallProfiles(b, false)
++}
++
++func benchmarkManySmallProfiles(b *testing.B, useMerger bool) {
++	base := realisticSizes(0.06) // ~150 strings / 120 functions / 120 locations / 240 stacks
++	for _, batch := range []int{64, 256, 1024} {
++		b.Run(fmt.Sprintf("batch=%d", batch), func(b *testing.B) {
++			b.ReportAllocs()
++			for b.Loop() {
++				b.StopTimer()
++				dst := NewProfiles()
++				srcs := make([]Profiles, batch)
++				for i := range srcs {
++					s := NewProfiles()
++					fillRealisticProfile(s.Dictionary(), base, 0.9, i)
++					srcs[i] = s
++				}
++				b.StartTimer()
++
++				if useMerger {
++					m := NewMerger(dst)
++					for i := range srcs {
++						if err := m.Merge(srcs[i]); err != nil {
++							b.Fatal(err)
++						}
++					}
++				} else {
++					for i := range srcs {
++						if err := srcs[i].MergeTo(dst); err != nil {
++							b.Fatal(err)
++						}
++					}
++				}
++			}
++		})
++	}
++}

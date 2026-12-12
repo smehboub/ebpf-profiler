@@ -1,0 +1,42 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  headers_setter:
+    headers:
+      - action: upsert
+        key: X-Scope-OrgID
+        from_context: k8s.namespace.labels.organization
+        default_value: default
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  partitioning:
+    keys:
+      k8s.namespace.labels.organization: 'resource.attributes["k8s.namespace.labels.organization"]'
+
+exporters:
+  otlp_grpc/profiling:
+    endpoint: pyroscope:4040
+    tls:
+      insecure: true
+    auth:
+      authenticator: headers_setter
+    sending_queue:
+      batch:
+        flush_timeout: 200ms
+        partition:
+          metadata_keys:
+            - k8s.namespace.labels.organization
+
+service:
+  extensions: [health_check, headers_setter]
+  pipelines:
+    profiles:
+      receivers: [otlp]
+      processors: [partitioning]
+      exporters: [otlp_grpc/profiling]
