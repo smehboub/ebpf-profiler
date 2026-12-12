@@ -1,0 +1,1009 @@
+diff --git a/processor/partitioningprocessor/benchmark_test.go b/processor/partitioningprocessor/benchmark_test.go
+index 90222ae2..40041f1a 100644
+--- a/processor/partitioningprocessor/benchmark_test.go
++++ b/processor/partitioningprocessor/benchmark_test.go
+@@ -14,6 +14,7 @@ import (
+ 	"go.opentelemetry.io/collector/pdata/pcommon"
+ 	"go.opentelemetry.io/collector/pdata/plog"
+ 	"go.opentelemetry.io/collector/pdata/pmetric"
++	"go.opentelemetry.io/collector/pdata/pprofile"
+ 	"go.opentelemetry.io/collector/pdata/ptrace"
+ )
+ 
+@@ -178,6 +179,28 @@ func genBenchMetrics(dpLevel bool, parts int) pmetric.Metrics {
+ 	return md
+ }
+ 
++const benchProfilesPerScope = 50
++
++func genBenchProfiles(parts int) pprofile.Profiles {
++	pd := newTestProfiles()
++	pi := 0
++	for range benchResources {
++		rp := pd.ResourceProfiles().AppendEmpty()
++		putBenchAttrs(rp.Resource().Attributes())
++		for range benchScopes {
++			sp := rp.ScopeProfiles().AppendEmpty()
++			sp.Scope().SetName("scope")
++			for range benchProfilesPerScope {
++				p := sp.Profiles().AppendEmpty()
++				p.SetOriginalPayloadFormat(partValue(pi, parts))
++				p.Samples().AppendEmpty()
++				pi++
++			}
++		}
++	}
++	return pd
++}
++
+ // cloneable is implemented by the top-level pdata containers.
+ type cloneable[T any] interface{ CopyTo(T) }
+ 
+@@ -264,3 +287,15 @@ func BenchmarkMetrics(b *testing.B) {
+ 		}
+ 	}
+ }
++
++func BenchmarkProfiles(b *testing.B) {
++	for _, parts := range []int{1, 10} {
++		b.Run(fmt.Sprintf("profile/%dpartitions", parts), func(b *testing.B) {
++			p, err := createProfilesProcessor(b.Context(), nopSettings(),
++				newBenchConfig(`profile.original_payload_format`), consumertest.NewNop())
++			require.NoError(b, err)
++			pd := genBenchProfiles(parts)
++			runBench(b, pd, pprofile.NewProfiles, func(in pprofile.Profiles) error { return p.ConsumeProfiles(b.Context(), in) })
++		})
++	}
++}
+diff --git a/processor/partitioningprocessor/factory.go b/processor/partitioningprocessor/factory.go
+index 5b6b05fa..5b26d342 100644
+--- a/processor/partitioningprocessor/factory.go
++++ b/processor/partitioningprocessor/factory.go
+@@ -111,11 +111,26 @@ func createMetricsProcessor(ctx context.Context, set processor.Settings, cfg com
+ 	)
+ }
+ 
+-// NOTE: the profiles processor below is a no-op passthrough that forwards
+-// telemetry unchanged. Partitioning for profiles will follow in a subsequent PR.
+ func createProfilesProcessor(ctx context.Context, set processor.Settings, cfg component.Config, next xconsumer.Profiles) (xprocessor.Profiles, error) {
+-	return xprocessorhelper.NewProfiles(ctx, set, cfg, next,
++	c := cfg.(*Config)
++	keyNames, expressions := sortedPartitionKeys(c.Keys)
++	p, err := newProfilesPartitioner(expressions, set.TelemetrySettings)
++	if err != nil {
++		return nil, err
++	}
++	tb, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
++	if err != nil {
++		return nil, err
++	}
++	pp := &partitioningProcessor{
++		telemetry:           tb,
++		nextProfiles:        next,
++		profilesPartitioner: p,
++		keyNames:            keyNames,
++	}
++	return xprocessorhelper.NewProfiles(ctx, set, cfg, pp,
+ 		func(_ context.Context, pd pprofile.Profiles) (pprofile.Profiles, error) { return pd, nil },
++		xprocessorhelper.WithCapabilities(consumer.Capabilities{MutatesData: true}),
+ 	)
+ }
+ 
+diff --git a/processor/partitioningprocessor/factory_test.go b/processor/partitioningprocessor/factory_test.go
+index f03240b7..ef71ac93 100644
+--- a/processor/partitioningprocessor/factory_test.go
++++ b/processor/partitioningprocessor/factory_test.go
+@@ -65,6 +65,20 @@ func TestCreateMetricsProcessor_InvalidOTTL(t *testing.T) {
+ 	assert.Error(t, err)
+ }
+ 
++func TestCreateProfilesProcessor_ValidConfig(t *testing.T) {
++	f := NewFactory()
++	p, err := f.(xprocessor.Factory).CreateProfiles(t.Context(), nopSettings(), validConfig(), consumertest.NewNop())
++	require.NoError(t, err)
++	assert.NotNil(t, p)
++}
++
++func TestCreateProfilesProcessor_InvalidOTTL(t *testing.T) {
++	f := NewFactory()
++	cfg := &Config{Keys: map[string]string{"bad": "not_a_valid_expression("}}
++	_, err := f.(xprocessor.Factory).CreateProfiles(t.Context(), nopSettings(), cfg, consumertest.NewNop())
++	assert.Error(t, err)
++}
++
+ func TestCreateDefaultConfig(t *testing.T) {
+ 	cfg := NewFactory().CreateDefaultConfig()
+ 	assert.Equal(t, &Config{}, cfg)
+diff --git a/processor/partitioningprocessor/go.mod b/processor/partitioningprocessor/go.mod
+index e16cbb8c..4f0416ba 100644
+--- a/processor/partitioningprocessor/go.mod
++++ b/processor/partitioningprocessor/go.mod
+@@ -3,6 +3,7 @@ module github.com/open-telemetry/opentelemetry-collector-contrib/processor/parti
+ go 1.26.0
+ 
+ require (
++	github.com/open-telemetry/sig-profiling/profcheck v0.0.0-20261012114705-2b1781f8d2d6
+ 	github.com/stretchr/testify v1.12.1
+ 	go.opentelemetry.io/collector/client v1.73.0
+ 	go.opentelemetry.io/collector/component v1.73.0
+@@ -22,7 +23,9 @@ require (
+ 	go.opentelemetry.io/collector/processor/processorhelper/xprocessorhelper v0.167.0
+ 	go.opentelemetry.io/collector/processor/processortest v0.167.0
+ 	go.opentelemetry.io/collector/processor/xprocessor v0.167.0
++	go.opentelemetry.io/proto/otlp/profiles/v1development v0.4.0
+ 	go.uber.org/goleak v1.3.0
++	google.golang.org/protobuf v1.36.12
+ )
+ 
+ require (
+@@ -55,13 +58,13 @@ require (
+ 	go.opentelemetry.io/collector/receiver/receivertest v0.167.0 // indirect
+ 	go.opentelemetry.io/collector/receiver/xreceiver v0.167.0 // indirect
+ 	go.opentelemetry.io/otel/log v1.48.0 // indirect
++	go.opentelemetry.io/proto/otlp v1.11.0 // indirect
+ 	go.yaml.in/yaml/v4 v4.0.0 // indirect
+ 	golang.org/x/exp v0.0.0-20260218203240-3dfff04db8fa // indirect
+ 	golang.org/x/net v0.60.0 // indirect
+ 	golang.org/x/text v0.44.0 // indirect
+ 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
+ 	google.golang.org/grpc v1.85.0 // indirect
+-	google.golang.org/protobuf v1.36.12 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ )
+ 
+@@ -82,11 +85,12 @@ require (
+ 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
+ 	github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee // indirect
+ 	github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl v1.6.0
++	github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/xprofile v0.167.0
+ 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
+ 	go.opentelemetry.io/collector/component/componentstatus v0.167.0 // indirect
+ 	go.opentelemetry.io/collector/featuregate v1.73.0 // indirect
+ 	go.opentelemetry.io/collector/internal/componentalias v0.167.0 // indirect
+-	go.opentelemetry.io/collector/pdata/testdata v0.167.0 // indirect
++	go.opentelemetry.io/collector/pdata/testdata v0.167.0
+ 	go.opentelemetry.io/collector/pipeline v1.73.0 // indirect
+ 	go.opentelemetry.io/otel v1.48.0
+ 	go.opentelemetry.io/otel/metric v1.48.0
+@@ -108,3 +112,5 @@ replace github.com/open-telemetry/opentelemetry-collector-contrib/pkg/golden =>
+ replace github.com/open-telemetry/opentelemetry-collector-contrib/internal/coreinternal => ../../internal/coreinternal
+ 
+ replace github.com/open-telemetry/opentelemetry-collector-contrib/internal/common => ../../internal/common
++
++replace github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/xprofile => ../../pkg/ottl/contexts/xprofile
+diff --git a/processor/partitioningprocessor/go.sum b/processor/partitioningprocessor/go.sum
+index fbacdb8e..7b941493 100644
+--- a/processor/partitioningprocessor/go.sum
++++ b/processor/partitioningprocessor/go.sum
+@@ -74,6 +74,8 @@ github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJ
+ github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
+ github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee h1:W5t00kpgFdJifH4BDsTlE89Zl93FEloxaWZfGcifgq8=
+ github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
++github.com/open-telemetry/sig-profiling/profcheck v0.0.0-20261012114705-2b1781f8d2d6 h1:QQKx0G0y2MlTeYYHm9I94r3us3lQ5GMPJJZ0iiyaTvw=
++github.com/open-telemetry/sig-profiling/profcheck v0.0.0-20261012114705-2b1781f8d2d6/go.mod h1:Yx8X+YSew1eapWwDNomynaAmFL5xG9cjzJKbT21sKGE=
+ github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+ github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
+@@ -136,8 +138,6 @@ go.opentelemetry.io/collector/internal/testutil v0.167.0 h1:64YIo3L4DoSIWWlQ29z0
+ go.opentelemetry.io/collector/internal/testutil v0.167.0/go.mod h1:zfT9/ePD6eZupKT8wl7btv87rCkmmIAcbtmNfnEohJM=
+ go.opentelemetry.io/collector/pdata v1.73.0 h1:A+1U9nzwjziWXbSJvzO21y6du3MDtR6tM0ybxZ+TICQ=
+ go.opentelemetry.io/collector/pdata v1.73.0/go.mod h1:SGfc8ZtfIabNB7d5B6kYBZiC1A8aWKdNE9Gz0E6ojIE=
+-go.opentelemetry.io/collector/pdata/pprofile v0.167.0 h1:cqFzVcmtqmJ8n/ZrDc/CLM7gG9YBpq/79Nv6Re47xVg=
+-go.opentelemetry.io/collector/pdata/pprofile v0.167.0/go.mod h1:ANE5Upx5M/W1IJpnLSt3sXkxn7Lq8xw8yXPs/l2FGbI=
+ go.opentelemetry.io/collector/pdata/testdata v0.167.0 h1:3a04vC9OCEoH1H5rskT7TUn8+OzGxsl4a6sOPbn7Nq0=
+ go.opentelemetry.io/collector/pdata/testdata v0.167.0/go.mod h1:LGVlYis8mU6XlHNfzEqESvWZu3OiubBz3ZDWaPaaxnE=
+ go.opentelemetry.io/collector/pdata/xpdata v0.167.0 h1:BaanKoclP7GPmCi1qgfovD5OH9/Bas4WZfaFTRqTUB4=
+@@ -176,6 +176,10 @@ go.opentelemetry.io/otel/sdk/metric v1.48.0 h1:zu7cDV8E+M/ZMSHuG4xXp+mJerzJZ9Gvd
+ go.opentelemetry.io/otel/sdk/metric v1.48.0/go.mod h1:QuH0bjjuGpdityXBrF3+JmVRvyvKRJeCk3NxBgiQzCo=
+ go.opentelemetry.io/otel/trace v1.48.0 h1:iHfNaHEbGEuR+KbEI9A53POz65oqZN4Et+QcRma2iGk=
+ go.opentelemetry.io/otel/trace v1.48.0/go.mod h1:bwi5DwkYvU0t4AhGnAkfZ4YJDQosiB0zKnba7+bxvTU=
++go.opentelemetry.io/proto/otlp v1.11.0 h1:5rrYs0Ykyj50sdU/JU0x8etU+LubXWb+gED6TbEdMIk=
++go.opentelemetry.io/proto/otlp v1.11.0/go.mod h1:SmVizdCOAm3XBtG1g1NnOdhW6jtddT72hLMhv8VwA8E=
++go.opentelemetry.io/proto/otlp/profiles/v1development v0.4.0 h1:K8fVW1jW1xn4iKqvoUED5jDQhlJcYhQ1houjU8clQp0=
++go.opentelemetry.io/proto/otlp/profiles/v1development v0.4.0/go.mod h1:pD9EreXXWprVGOuyN/YOTap/X0bKu0Za4yVOiW55/ic=
+ go.opentelemetry.io/proto/slim/otlp v1.11.1 h1:qf2OA3kQcIDXh3q7b6kc0IzRe8BFXlVIlH5uaOACrVQ=
+ go.opentelemetry.io/proto/slim/otlp v1.11.1/go.mod h1:15pWfj6/rYjQzyrC3ZGQoZ0rNgLqI/Lk+jFgYgV4UIE=
+ go.opentelemetry.io/proto/slim/otlp/collector/profiles/v1development v0.4.1 h1:pgPIbi29ViNY/gE//bHlHuLyqHE+PDhhw7jAhItWIaM=
+diff --git a/processor/partitioningprocessor/processor.go b/processor/partitioningprocessor/processor.go
+index fead8b2f..b89a915b 100644
+--- a/processor/partitioningprocessor/processor.go
++++ b/processor/partitioningprocessor/processor.go
+@@ -12,8 +12,10 @@ import (
+ 	"go.opentelemetry.io/collector/client"
+ 	"go.opentelemetry.io/collector/consumer"
+ 	"go.opentelemetry.io/collector/consumer/consumererror"
++	"go.opentelemetry.io/collector/consumer/xconsumer"
+ 	"go.opentelemetry.io/collector/pdata/plog"
+ 	"go.opentelemetry.io/collector/pdata/pmetric"
++	"go.opentelemetry.io/collector/pdata/pprofile"
+ 	"go.opentelemetry.io/collector/pdata/ptrace"
+ 	"go.opentelemetry.io/otel/attribute"
+ 	"go.opentelemetry.io/otel/metric"
+@@ -24,12 +26,14 @@ import (
+ // partitioningProcessor is the consumer wrapped by processorhelper; it
+ // splits each batch and fans the partitions out to the next consumer.
+ type partitioningProcessor struct {
+-	nextLogs           consumer.Logs
+-	logsPartitioner    logsPartitioner
+-	nextTraces         consumer.Traces
+-	tracesPartitioner  tracesPartitioner
+-	nextMetrics        consumer.Metrics
+-	metricsPartitioner metricsPartitioner
++	nextLogs            consumer.Logs
++	logsPartitioner     logsPartitioner
++	nextTraces          consumer.Traces
++	tracesPartitioner   tracesPartitioner
++	nextMetrics         consumer.Metrics
++	metricsPartitioner  metricsPartitioner
++	nextProfiles        xconsumer.Profiles
++	profilesPartitioner profilesPartitioner
+ 
+ 	// keyNames holds the lower-cased partition key names in sorted order,
+ 	// matching the order of values produced by each partitioner.
+@@ -71,6 +75,15 @@ func (p *partitioningProcessor) ConsumeMetrics(ctx context.Context, md pmetric.M
+ 	return consumePartitions(ctx, p.keyNames, parts, p.nextMetrics.ConsumeMetrics)
+ }
+ 
++func (p *partitioningProcessor) ConsumeProfiles(ctx context.Context, pd pprofile.Profiles) error {
++	parts, err := p.profilesPartitioner.partitionProfiles(ctx, pd)
++	if err != nil {
++		return p.keyEvaluationError(ctx, err)
++	}
++	p.recordPartitions(ctx, len(parts))
++	return consumePartitions(ctx, p.keyNames, parts, p.nextProfiles.ConsumeProfiles)
++}
++
+ // error.type values for otelcol.processor.partitioning.key_evaluation.errors, built once
+ // so that recording an error does not allocate.
+ var (
+diff --git a/processor/partitioningprocessor/processor_test.go b/processor/partitioningprocessor/processor_test.go
+index 372271f3..52544cbc 100644
+--- a/processor/partitioningprocessor/processor_test.go
++++ b/processor/partitioningprocessor/processor_test.go
+@@ -16,10 +16,13 @@ import (
+ 	"go.opentelemetry.io/collector/consumer"
+ 	"go.opentelemetry.io/collector/consumer/consumererror"
+ 	"go.opentelemetry.io/collector/consumer/consumertest"
++	"go.opentelemetry.io/collector/consumer/xconsumer"
+ 	"go.opentelemetry.io/collector/pdata/plog"
+ 	"go.opentelemetry.io/collector/pdata/pmetric"
++	"go.opentelemetry.io/collector/pdata/pprofile"
+ 	"go.opentelemetry.io/collector/pdata/ptrace"
+ 	"go.opentelemetry.io/collector/processor"
++	"go.opentelemetry.io/collector/processor/xprocessor"
+ 	"go.opentelemetry.io/otel/attribute"
+ 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+ 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
+@@ -48,6 +51,13 @@ func buildMetricsProcessor(t *testing.T, cfg *Config, next consumer.Metrics) pro
+ 	return p
+ }
+ 
++func buildProfilesProcessor(t *testing.T, cfg *Config, next xconsumer.Profiles) xprocessor.Profiles {
++	t.Helper()
++	p, err := createProfilesProcessor(t.Context(), nopSettings(), cfg, next)
++	require.NoError(t, err)
++	return p
++}
++
+ func TestConsumeLogs_SinglePartition_OneCall(t *testing.T) {
+ 	sink := &consumertest.LogsSink{}
+ 	proc := buildLogsProcessor(t, &Config{Keys: map[string]string{
+@@ -718,3 +728,86 @@ func TestConsumeLogs_RecordsKeyEvaluationErrors_EvaluationFailed(t *testing.T) {
+ 		}},
+ 		metricdatatest.IgnoreTimestamp())
+ }
++
++func TestConsumeProfiles_Basic(t *testing.T) {
++	var (
++		calls int
++		gotMD client.Metadata
++	)
++	next := &capturingProfilesConsumer{fn: func(ctx context.Context, _ pprofile.Profiles) error {
++		calls++
++		gotMD = client.FromContext(ctx).Metadata
++		return nil
++	}}
++
++	proc := buildProfilesProcessor(t, &Config{Keys: map[string]string{
++		"tenant_id": `resource.attributes["tenant.id"]`,
++	}}, next)
++
++	profiles := newTestProfiles()
++	rp := profiles.ResourceProfiles().AppendEmpty()
++	rp.Resource().Attributes().PutStr("tenant.id", "acme")
++	rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++
++	require.NoError(t, proc.ConsumeProfiles(t.Context(), profiles))
++	assert.Equal(t, 1, calls)
++	assert.Equal(t, []string{"acme"}, gotMD.Get("tenant_id"))
++}
++
++func TestConsumeProfiles_OTelColContext_ClientMetadata(t *testing.T) {
++	var (
++		calls int
++		gotMD client.Metadata
++	)
++	next := &capturingProfilesConsumer{fn: func(ctx context.Context, _ pprofile.Profiles) error {
++		calls++
++		gotMD = client.FromContext(ctx).Metadata
++		return nil
++	}}
++
++	proc := buildProfilesProcessor(t, &Config{Keys: map[string]string{
++		"profiles_topic": `otelcol.client.metadata["x-tenant-id"][0]`,
++	}}, next)
++
++	ctx := client.NewContext(t.Context(), client.Info{
++		Metadata: client.NewMetadata(map[string][]string{
++			"x-tenant-id": {"acme"},
++		}),
++	})
++
++	profiles := newTestProfiles()
++	profiles.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++
++	require.NoError(t, proc.ConsumeProfiles(ctx, profiles))
++	assert.Equal(t, 1, calls)
++	assert.Equal(t, []string{"acme"}, gotMD.Get("x-tenant-id"))
++	assert.Equal(t, []string{"acme"}, gotMD.Get("profiles_topic"))
++}
++
++func TestConsumeProfiles_NonStringKeyIsPermanentError(t *testing.T) {
++	proc := buildProfilesProcessor(t, &Config{Keys: map[string]string{
++		"count": `resource.attributes["count"]`,
++	}}, consumertest.NewNop())
++
++	profiles := newTestProfiles()
++	rp := profiles.ResourceProfiles().AppendEmpty()
++	rp.Resource().Attributes().PutInt("count", 1)
++	rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++
++	err := proc.ConsumeProfiles(t.Context(), profiles)
++	require.Error(t, err)
++	assert.True(t, consumererror.IsPermanent(err))
++}
++
++type capturingProfilesConsumer struct {
++	fn func(ctx context.Context, pd pprofile.Profiles) error
++}
++
++func (*capturingProfilesConsumer) Capabilities() consumer.Capabilities {
++	return consumer.Capabilities{}
++}
++
++func (c *capturingProfilesConsumer) ConsumeProfiles(ctx context.Context, pd pprofile.Profiles) error {
++	return c.fn(ctx, pd)
++}
++
+diff --git a/processor/partitioningprocessor/profiles.go b/processor/partitioningprocessor/profiles.go
+new file mode 100644
+index 00000000..5db9e3f5
+--- /dev/null
++++ b/processor/partitioningprocessor/profiles.go
+@@ -0,0 +1,267 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package partitioningprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/partitioningprocessor"
++
++import (
++	"context"
++
++	"go.opentelemetry.io/collector/component"
++	"go.opentelemetry.io/collector/pdata/pprofile"
++
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlotelcol"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlresource"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlscope"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/xprofile/ottlprofile"
++	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottlfuncs"
++)
++
++type profilesPartitioner interface {
++	partitionProfiles(ctx context.Context, pd pprofile.Profiles) ([]partitionedProfiles, error)
++}
++
++type partitionedProfiles = partitioned[pprofile.Profiles]
++
++// otelcolProfilesPartitioner evaluates expressions against the request-scoped otelcol context.
++type otelcolProfilesPartitioner struct {
++	expressions []*ottl.ValueExpression[*ottlotelcol.TransformContext]
++}
++
++func (p *otelcolProfilesPartitioner) partitionProfiles(ctx context.Context, pd pprofile.Profiles) ([]partitionedProfiles, error) {
++	if pd.ResourceProfiles().Len() == 0 {
++		return nil, nil
++	}
++	values := make([]keyValue, len(p.expressions))
++	if err := evaluateStringExpressions(ctx, p.expressions, ottlotelcol.NewTransformContext(), values); err != nil {
++		return nil, err
++	}
++	return []partitionedProfiles{{values: values, data: pd}}, nil
++}
++
++// resourceProfilesPartitioner evaluates expressions at the ResourceProfiles level.
++type resourceProfilesPartitioner struct {
++	expressions []*ottl.ValueExpression[*ottlresource.TransformContext]
++}
++
++func (p *resourceProfilesPartitioner) partitionProfiles(ctx context.Context, pd pprofile.Profiles) ([]partitionedProfiles, error) {
++	g := newGrouper(len(p.expressions))
++	ids := make([]int32, 0, pd.ResourceProfiles().Len())
++	for _, rp := range pd.ResourceProfiles().All() {
++		id, err := assign(ctx, g, p.expressions, ottlresource.NewTransformContext(rp.Resource(), rp))
++		if err != nil {
++			return nil, err
++		}
++		ids = append(ids, int32(id))
++	}
++	if parts, ok := single(g, pd); ok {
++		return parts, nil
++	}
++
++	parts := newPartitions(g, pprofile.NewProfiles)
++	for i, rp := range pd.ResourceProfiles().All() {
++		rp.MoveTo(parts[ids[i]].data.ResourceProfiles().AppendEmpty())
++	}
++	return finalizeProfilePartitions(pd.Dictionary(), parts)
++}
++
++// scopeProfilesPartitioner evaluates expressions at the ScopeProfiles level.
++type scopeProfilesPartitioner struct {
++	expressions []*ottl.ValueExpression[*ottlscope.TransformContext]
++}
++
++func (p *scopeProfilesPartitioner) partitionProfiles(ctx context.Context, pd pprofile.Profiles) ([]partitionedProfiles, error) {
++	g := newGrouper(len(p.expressions))
++	var ids []int32
++	for _, rp := range pd.ResourceProfiles().All() {
++		for _, sp := range rp.ScopeProfiles().All() {
++			id, err := assign(ctx, g, p.expressions, ottlscope.NewTransformContext(sp.Scope(), rp.Resource(), sp, rp))
++			if err != nil {
++				return nil, err
++			}
++			ids = append(ids, int32(id))
++		}
++	}
++	if parts, ok := single(g, pd); ok {
++		return parts, nil
++	}
++
++	parts := newPartitions(g, pprofile.NewProfiles)
++	dests := make([]profilesDest, len(parts))
++	for _, rp := range pd.ResourceProfiles().All() {
++		for _, sp := range rp.ScopeProfiles().All() {
++			id := ids[0]
++			ids = ids[1:]
++			sp.MoveTo(dests[id].resource(parts[id].data, rp).ScopeProfiles().AppendEmpty())
++		}
++	}
++	return finalizeProfilePartitions(pd.Dictionary(), parts)
++}
++
++// profileProfilesPartitioner evaluates expressions at the Profile level.
++type profileProfilesPartitioner struct {
++	expressions []*ottl.ValueExpression[*ottlprofile.TransformContext]
++}
++
++func (p *profileProfilesPartitioner) partitionProfiles(ctx context.Context, pd pprofile.Profiles) ([]partitionedProfiles, error) {
++	dict := pd.Dictionary()
++	g := newGrouper(len(p.expressions))
++	var ids []int32
++	for _, rp := range pd.ResourceProfiles().All() {
++		for _, sp := range rp.ScopeProfiles().All() {
++			for _, profile := range sp.Profiles().All() {
++				id, err := assign(ctx, g, p.expressions, ottlprofile.NewTransformContext(rp, sp, profile, dict))
++				if err != nil {
++					return nil, err
++				}
++				ids = append(ids, int32(id))
++			}
++		}
++	}
++	if parts, ok := single(g, pd); ok {
++		return parts, nil
++	}
++
++	parts := newPartitions(g, pprofile.NewProfiles)
++	dests := make([]profilesDest, len(parts))
++	for _, rp := range pd.ResourceProfiles().All() {
++		for _, sp := range rp.ScopeProfiles().All() {
++			for _, profile := range sp.Profiles().All() {
++				id := ids[0]
++				ids = ids[1:]
++				profile.MoveTo(dests[id].scope(parts[id].data, rp, sp).Profiles().AppendEmpty())
++			}
++		}
++	}
++	return finalizeProfilePartitions(pd.Dictionary(), parts)
++}
++
++// profilesDest tracks a partition's destination containers for the source
++// resource and scope currently being visited. Sources are visited in order
++// and never revisited, so only the most recent ones can match.
++type profilesDest struct {
++	srcRP, rp pprofile.ResourceProfiles
++	srcSP, sp pprofile.ScopeProfiles
++}
++
++func (d *profilesDest) resource(data pprofile.Profiles, src pprofile.ResourceProfiles) pprofile.ResourceProfiles {
++	if d.srcRP != src {
++		d.srcRP = src
++		d.rp = data.ResourceProfiles().AppendEmpty()
++		src.Resource().CopyTo(d.rp.Resource())
++		d.rp.SetSchemaUrl(src.SchemaUrl())
++	}
++	return d.rp
++}
++
++func (d *profilesDest) scope(data pprofile.Profiles, srcRP pprofile.ResourceProfiles, src pprofile.ScopeProfiles) pprofile.ScopeProfiles {
++	if d.srcSP != src {
++		d.srcSP = src
++		d.sp = d.resource(data, srcRP).ScopeProfiles().AppendEmpty()
++		src.Scope().CopyTo(d.sp.Scope())
++		d.sp.SetSchemaUrl(src.SchemaUrl())
++	}
++	return d.sp
++}
++
++func finalizeProfilePartitions(dict pprofile.ProfilesDictionary, parts []partitionedProfiles) ([]partitionedProfiles, error) {
++	for i := range parts {
++		p, err := pprofile.NewProfilesFromDictionary(dict, parts[i].data.ResourceProfiles())
++		if err != nil {
++			return nil, err
++		}
++		parts[i].data = p
++	}
++	return parts, nil
++}
++
++func newProfilesPartitioner(expressions []string, settings component.TelemetrySettings) (profilesPartitioner, error) {
++	otelcolParser, err := ottlotelcol.NewParser(
++		ottlfuncs.StandardConverters[*ottlotelcol.TransformContext](),
++		settings,
++		ottlotelcol.EnablePathContextNames(),
++	)
++	if err != nil {
++		return nil, err
++	}
++
++	resourceParser, err := ottlresource.NewParser(
++		ottlfuncs.StandardConverters[*ottlresource.TransformContext](),
++		settings,
++		ottlresource.EnablePathContextNames(),
++	)
++	if err != nil {
++		return nil, err
++	}
++
++	scopeParser, err := ottlscope.NewParser(
++		ottlfuncs.StandardConverters[*ottlscope.TransformContext](),
++		settings,
++		ottlscope.EnablePathContextNames(),
++	)
++	if err != nil {
++		return nil, err
++	}
++
++	profileParser, err := ottlprofile.NewParser(
++		ottlfuncs.StandardConverters[*ottlprofile.TransformContext](),
++		settings,
++		ottlprofile.EnablePathContextNames(),
++	)
++	if err != nil {
++		return nil, err
++	}
++
++	pc, err := ottl.NewParserCollection[profilesPartitioner](
++		settings,
++		ottl.WithParserCollectionContext[*ottlotelcol.TransformContext, profilesPartitioner](
++			ottlotelcol.ContextName,
++			&otelcolParser,
++			ottl.WithValueExpressionConverter(func(
++				_ *ottl.ParserCollection[profilesPartitioner],
++				_ ottl.ValueExpressionsGetter,
++				parsed []*ottl.ValueExpression[*ottlotelcol.TransformContext],
++			) (profilesPartitioner, error) {
++				return &otelcolProfilesPartitioner{expressions: parsed}, nil
++			}),
++		),
++		ottl.WithParserCollectionContext[*ottlresource.TransformContext, profilesPartitioner](
++			ottlresource.ContextName,
++			&resourceParser,
++			ottl.WithValueExpressionConverter(func(
++				_ *ottl.ParserCollection[profilesPartitioner],
++				_ ottl.ValueExpressionsGetter,
++				parsed []*ottl.ValueExpression[*ottlresource.TransformContext],
++			) (profilesPartitioner, error) {
++				return &resourceProfilesPartitioner{expressions: parsed}, nil
++			}),
++		),
++		ottl.WithParserCollectionContext[*ottlscope.TransformContext, profilesPartitioner](
++			ottlscope.ContextName,
++			&scopeParser,
++			ottl.WithValueExpressionConverter(func(
++				_ *ottl.ParserCollection[profilesPartitioner],
++				_ ottl.ValueExpressionsGetter,
++				parsed []*ottl.ValueExpression[*ottlscope.TransformContext],
++			) (profilesPartitioner, error) {
++				return &scopeProfilesPartitioner{expressions: parsed}, nil
++			}),
++		),
++		ottl.WithParserCollectionContext[*ottlprofile.TransformContext, profilesPartitioner](
++			ottlprofile.ContextName,
++			&profileParser,
++			ottl.WithValueExpressionConverter(func(
++				_ *ottl.ParserCollection[profilesPartitioner],
++				_ ottl.ValueExpressionsGetter,
++				parsed []*ottl.ValueExpression[*ottlprofile.TransformContext],
++			) (profilesPartitioner, error) {
++				return &profileProfilesPartitioner{expressions: parsed}, nil
++			}),
++		),
++	)
++	if err != nil {
++		return nil, err
++	}
++
++	return pc.ParseValueExpressions(ottl.NewValueExpressionsGetter(expressions))
++}
+diff --git a/processor/partitioningprocessor/profiles_test.go b/processor/partitioningprocessor/profiles_test.go
+new file mode 100644
+index 00000000..7b9a712f
+--- /dev/null
++++ b/processor/partitioningprocessor/profiles_test.go
+@@ -0,0 +1,353 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package partitioningprocessor
++
++import (
++	"testing"
++
++	"github.com/open-telemetry/sig-profiling/profcheck"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"go.opentelemetry.io/collector/component/componenttest"
++	"go.opentelemetry.io/collector/pdata/pcommon"
++	"go.opentelemetry.io/collector/pdata/pprofile"
++	"go.opentelemetry.io/collector/pdata/testdata"
++	otlpprofiles "go.opentelemetry.io/proto/otlp/profiles/v1development"
++	"google.golang.org/protobuf/proto"
++)
++
++// --- parser tests ---
++
++func TestNewProfilesPartitioner_ResourceContext(t *testing.T) {
++	expressions := []string{`resource.attributes["tenant.id"]`}
++	p, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	require.NoError(t, err)
++	_, ok := p.(*resourceProfilesPartitioner)
++	assert.True(t, ok)
++}
++
++func TestNewProfilesPartitioner_ScopeContext(t *testing.T) {
++	expressions := []string{`scope.name`}
++	p, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	require.NoError(t, err)
++	_, ok := p.(*scopeProfilesPartitioner)
++	assert.True(t, ok)
++}
++
++func TestNewProfilesPartitioner_ProfileContext(t *testing.T) {
++	expressions := []string{`profile.attributes["x"]`}
++	p, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	require.NoError(t, err)
++	_, ok := p.(*profileProfilesPartitioner)
++	assert.True(t, ok)
++}
++
++func TestNewProfilesPartitioner_OTelColContext(t *testing.T) {
++	expressions := []string{`otelcol.client.metadata["x-tenant-id"][0]`}
++	p, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	require.NoError(t, err)
++	_, ok := p.(*otelcolProfilesPartitioner)
++	assert.True(t, ok)
++}
++
++func TestNewProfilesPartitioner_RejectsProfileSample(t *testing.T) {
++	expressions := []string{`profilesample.value`}
++	_, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	assert.Error(t, err, "profilesample context should be rejected")
++}
++
++func TestNewProfilesPartitioner_InvalidExpression(t *testing.T) {
++	expressions := []string{`not_a_valid_expression(`}
++	_, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	assert.Error(t, err)
++}
++
++// --- partitioner tests ---
++
++func TestPartitionProfiles_ResourcePartitioning(t *testing.T) {
++	pd := newTestProfiles()
++	for _, tenant := range []string{"t1", "t2", "t1"} {
++		rp := pd.ResourceProfiles().AppendEmpty()
++		rp.Resource().Attributes().PutStr("tenant.id", tenant)
++		rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++	}
++
++	result := partitionProfiles(t, pd,
++		`resource.attributes["tenant.id"]`,
++	)
++	require.Len(t, result, 2)
++
++	counts := make(map[string]int)
++	for _, pp := range result {
++		require.Len(t, pp.values, 1)
++		requireConformant(t, pp.data)
++		counts[pp.values[0].value] = pp.data.ResourceProfiles().Len()
++	}
++	assert.Equal(t, 2, counts["t1"])
++	assert.Equal(t, 1, counts["t2"])
++}
++
++func TestPartitionProfiles_ScopePartitioning(t *testing.T) {
++	pd := newTestProfiles()
++	rp := pd.ResourceProfiles().AppendEmpty()
++
++	sp1 := rp.ScopeProfiles().AppendEmpty()
++	sp1.Scope().SetName("scope-a")
++	sp1.Profiles().AppendEmpty()
++
++	sp2 := rp.ScopeProfiles().AppendEmpty()
++	sp2.Scope().SetName("scope-b")
++	sp2.Profiles().AppendEmpty()
++
++	result := partitionProfiles(t, pd,
++		`scope.name`,
++	)
++	require.Len(t, result, 2)
++
++	scopes := make(map[string]bool)
++	for _, pp := range result {
++		require.Len(t, pp.values, 1)
++		requireConformant(t, pp.data)
++		scopes[pp.values[0].value] = true
++	}
++	assert.True(t, scopes["scope-a"])
++	assert.True(t, scopes["scope-b"])
++}
++
++func TestPartitionProfiles_ProfilePartitioning(t *testing.T) {
++	pd := newTestProfiles()
++	rp := pd.ResourceProfiles().AppendEmpty()
++	sp := rp.ScopeProfiles().AppendEmpty()
++
++	for _, format := range []string{"pprof-a", "pprof-b", "pprof-a"} {
++		sp.Profiles().AppendEmpty().SetOriginalPayloadFormat(format)
++	}
++
++	result := partitionProfiles(t, pd,
++		`profile.original_payload_format`,
++	)
++	require.Len(t, result, 2)
++
++	counts := make(map[string]int)
++	for _, pp := range result {
++		require.Len(t, pp.values, 1)
++		requireConformant(t, pp.data)
++		require.Equal(t, 1, pp.data.ResourceProfiles().Len())
++		require.Equal(t, 1, pp.data.ResourceProfiles().At(0).ScopeProfiles().Len())
++		counts[pp.values[0].value] = pp.data.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().Len()
++	}
++	assert.Equal(t, 2, counts["pprof-a"])
++	assert.Equal(t, 1, counts["pprof-b"])
++}
++
++func TestPartitionProfiles_EmptyInput(t *testing.T) {
++	result := partitionProfiles(t, newTestProfiles(),
++		`resource.attributes["tenant.id"]`,
++	)
++	assert.Empty(t, result)
++}
++
++func TestPartitionProfiles_NilAttributeValue(t *testing.T) {
++	pd := newTestProfiles()
++	rp := pd.ResourceProfiles().AppendEmpty()
++	rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++
++	result := partitionProfiles(t, pd,
++		`resource.attributes["missing"]`,
++	)
++	require.Len(t, result, 1)
++	require.Len(t, result[0].values, 1)
++	assert.True(t, result[0].values[0].isNil)
++}
++
++func TestPartitionProfiles_PreservesSchemaURL(t *testing.T) {
++	pd := newTestProfiles()
++	rp := pd.ResourceProfiles().AppendEmpty()
++	rp.SetSchemaUrl("https://example.com/resource-schema")
++	sp := rp.ScopeProfiles().AppendEmpty()
++	sp.SetSchemaUrl("https://example.com/scope-schema")
++	sp.Scope().SetName("s")
++	sp.Profiles().AppendEmpty()
++
++	result := partitionProfiles(t, pd,
++		`scope.name`,
++	)
++	require.Len(t, result, 1)
++	destRP := result[0].data.ResourceProfiles().At(0)
++	assert.Equal(t, "https://example.com/resource-schema", destRP.SchemaUrl())
++	assert.Equal(t, "https://example.com/scope-schema", destRP.ScopeProfiles().At(0).SchemaUrl())
++}
++
++func TestPartitionProfiles_PreservesDictionary(t *testing.T) {
++	pd := newTestProfiles()
++	dict := pd.Dictionary()
++	keyIdx := int32(dict.StringTable().Len())
++	dict.StringTable().Append("attr.key", "unit")
++	attrIdx := int32(dict.AttributeTable().Len())
++	attr := dict.AttributeTable().AppendEmpty()
++	attr.SetKeyStrindex(keyIdx)
++	attr.SetUnitStrindex(keyIdx + 1)
++	attr.Value().SetStr("v")
++
++	rp := pd.ResourceProfiles().AppendEmpty()
++	rp.Resource().Attributes().PutStr("tenant.id", "t1")
++	sp := rp.ScopeProfiles().AppendEmpty()
++	profile := sp.Profiles().AppendEmpty()
++	profile.AttributeIndices().Append(attrIdx)
++
++	result := partitionProfiles(t, pd,
++		`resource.attributes["tenant.id"]`,
++	)
++	require.Len(t, result, 1)
++
++	got := result[0].data
++	assert.Equal(t, dict.StringTable().Len(), got.Dictionary().StringTable().Len(), "partitioned profiles should retain referenced dictionary strings")
++	assert.Equal(t, dict.AttributeTable().Len(), got.Dictionary().AttributeTable().Len(), "partitioned profiles should retain referenced dictionary attributes")
++	assert.Equal(t, attrIdx, got.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0).AttributeIndices().At(0))
++	requireConformant(t, got)
++}
++
++func partitionProfiles(t *testing.T, pd pprofile.Profiles, expressions ...string) []partitionedProfiles {
++	t.Helper()
++	p, err := newProfilesPartitioner(expressions, componenttest.NewNopTelemetrySettings())
++	require.NoError(t, err)
++	result, err := p.partitionProfiles(t.Context(), pd)
++	require.NoError(t, err)
++	return result
++}
++
++// newTestProfiles returns Profiles with a conventional dictionary (an empty
++// entry at index 0 of every table) and no resource profiles.
++func newTestProfiles() pprofile.Profiles {
++	pd := testdata.GenerateProfiles(0)
++	pd.ResourceProfiles().RemoveIf(func(pprofile.ResourceProfiles) bool { return true })
++	return pd
++}
++
++func TestPartitionProfiles_PartitionDictionaries(t *testing.T) {
++	// One dictionary attribute per tenant, each referenced only by that
++	// tenant's profile, so every partition must end up with its own dictionary.
++	pd := pprofile.NewProfiles()
++	dict := pd.Dictionary()
++	dict.StringTable().Append("", "owner")
++	dict.AttributeTable().AppendEmpty()
++	dict.MappingTable().AppendEmpty()
++	dict.LocationTable().AppendEmpty()
++	dict.FunctionTable().AppendEmpty()
++	dict.LinkTable().AppendEmpty()
++	dict.StackTable().AppendEmpty()
++	for _, tenant := range []string{"t1", "t2"} {
++		attrIdx := int32(dict.AttributeTable().Len())
++		attr := dict.AttributeTable().AppendEmpty()
++		attr.SetKeyStrindex(1)
++		attr.Value().SetStr(tenant)
++
++		rp := pd.ResourceProfiles().AppendEmpty()
++		rp.Resource().Attributes().PutStr("tenant.id", tenant)
++		rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty().AttributeIndices().Append(attrIdx)
++	}
++	requireConformant(t, pd)
++
++	result := partitionProfiles(t, pd, `resource.attributes["tenant.id"]`)
++	require.Len(t, result, 2)
++	for _, pp := range result {
++		requireConformant(t, pp.data)
++	}
++}
++
++func TestPartitionProfiles_PartitionDictionariesWithLinksAndStacks(t *testing.T) {
++	pd := pprofile.NewProfiles()
++	dict := pd.Dictionary()
++	dict.StringTable().Append("")
++	dict.AttributeTable().AppendEmpty()
++	dict.MappingTable().AppendEmpty()
++	dict.LocationTable().AppendEmpty()
++	dict.FunctionTable().AppendEmpty()
++	dict.LinkTable().AppendEmpty()
++	dict.StackTable().AppendEmpty()
++
++	str := func(s string) int32 {
++		dict.StringTable().Append(s)
++		return int32(dict.StringTable().Len() - 1)
++	}
++	addTenant := func(org string, spanByte byte) {
++		fnIdx := int32(dict.FunctionTable().Len())
++		dict.FunctionTable().AppendEmpty().SetNameStrindex(str("fn-" + org))
++		locIdx := int32(dict.LocationTable().Len())
++		dict.LocationTable().AppendEmpty().Lines().AppendEmpty().SetFunctionIndex(fnIdx)
++		stIdx := int32(dict.StackTable().Len())
++		dict.StackTable().AppendEmpty().LocationIndices().Append(locIdx)
++		var lnkIdx int32
++		if spanByte != 0 {
++			lnkIdx = int32(dict.LinkTable().Len())
++			lnk := dict.LinkTable().AppendEmpty()
++			lnk.SetTraceID(pcommon.TraceID([16]byte{spanByte}))
++			lnk.SetSpanID(pcommon.SpanID([8]byte{spanByte}))
++		}
++
++		rp := pd.ResourceProfiles().AppendEmpty()
++		if org != "" {
++			rp.Resource().Attributes().PutStr("k8s.namespace.labels.organization", org)
++		}
++		sample := rp.ScopeProfiles().AppendEmpty().Profiles().AppendEmpty().Samples().AppendEmpty()
++		sample.SetStackIndex(stIdx)
++		sample.SetLinkIndex(lnkIdx)
++		sample.Values().Append(1)
++	}
++
++	addTenant("org-a", 0x0a)
++	addTenant("org-b", 0x0b)
++	addTenant("", 0)
++	requireConformant(t, pd)
++
++	result := partitionProfiles(t, pd, `resource.attributes["k8s.namespace.labels.organization"]`)
++	require.Len(t, result, 3)
++
++	seen := make(map[string]pprofile.Profiles)
++	for _, pp := range result {
++		requireConformant(t, pp.data)
++		key := "<nil>"
++		if !pp.values[0].isNil {
++			key = pp.values[0].value
++		}
++		seen[key] = pp.data
++	}
++	require.Contains(t, seen, "org-a")
++	require.Contains(t, seen, "org-b")
++	require.Contains(t, seen, "<nil>")
++
++	// Each partition carries only its own function/stack/link entries (plus index 0).
++	assert.Equal(t, 2, seen["org-a"].Dictionary().FunctionTable().Len())
++	assert.Equal(t, 2, seen["org-a"].Dictionary().LinkTable().Len())
++	assert.Equal(t, pcommon.SpanID([8]byte{0x0a}), seen["org-a"].Dictionary().LinkTable().At(1).SpanID())
++
++	assert.Equal(t, 2, seen["org-b"].Dictionary().FunctionTable().Len())
++	assert.Equal(t, 2, seen["org-b"].Dictionary().LinkTable().Len())
++	assert.Equal(t, pcommon.SpanID([8]byte{0x0b}), seen["org-b"].Dictionary().LinkTable().At(1).SpanID())
++
++	assert.Equal(t, 2, seen["<nil>"].Dictionary().FunctionTable().Len())
++	assert.Equal(t, 1, seen["<nil>"].Dictionary().LinkTable().Len())
++}
++
++// requireConformant checks pd against the profiling SIG conformance checker.
++func requireConformant(t *testing.T, pd pprofile.Profiles) {
++	t.Helper()
++	require.NoError(t, profcheck.ConformanceChecker{
++		CheckDictionaryDuplicates: true,
++		CheckDictionaryOrphans:    true,
++	}.Check(toProfilesData(t, pd)))
++}
++
++// toProfilesData converts pd to its OTLP proto form. It marshals a copy because
++// the marshaler rewrites attributes into dictionary references in place.
++func toProfilesData(t *testing.T, pd pprofile.Profiles) *otlpprofiles.ProfilesData {
++	t.Helper()
++	clone := pprofile.NewProfiles()
++	pd.CopyTo(clone)
++	b, err := (&pprofile.ProtoMarshaler{}).MarshalProfiles(clone)
++	require.NoError(t, err)
++	var data otlpprofiles.ProfilesData
++	require.NoError(t, proto.Unmarshal(b, &data))
++	return &data
++}

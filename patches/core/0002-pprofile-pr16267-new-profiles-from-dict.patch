@@ -1,0 +1,984 @@
+diff --git a/pdata/pprofile/dictionary_merge_bench_test.go b/pdata/pprofile/dictionary_merge_bench_test.go
+index 74021d1..316fe3b 100644
+--- a/pdata/pprofile/dictionary_merge_bench_test.go
++++ b/pdata/pprofile/dictionary_merge_bench_test.go
+@@ -264,6 +264,7 @@ func benchmarkFlush(b *testing.B, batch int, fill func(dict ProfilesDictionary,
+ 		for i := range srcs {
+ 			s := NewProfiles()
+ 			fill(s.Dictionary(), i)
++			referenceDictionary(s)
+ 			srcs[i] = s
+ 		}
+ 		b.StartTimer()
+@@ -328,3 +329,62 @@ func BenchmarkDictionaryMergeHotKey(b *testing.B) {
+ 		})
+ 	}
+ }
++
++// referenceDictionary appends a profile whose samples reference every stack,
++// plus a stack holding every location, so that MergeTo copies the dictionary
++// entries instead of skipping them as unreferenced.
++func referenceDictionary(p Profiles) {
++	d := p.Dictionary()
++	if d.StackTable().Len() == 0 {
++		d.StackTable().AppendEmpty()
++	}
++	all := d.StackTable().AppendEmpty()
++	for i := 1; i < d.LocationTable().Len(); i++ {
++		all.LocationIndices().Append(int32(i))
++	}
++	prof := p.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++	for i := 1; i < d.StackTable().Len(); i++ {
++		prof.Samples().AppendEmpty().SetStackIndex(int32(i))
++	}
++}
++
++// BenchmarkNewProfilesFromDictionary splits one realistic Profiles into parts,
++// each part's samples referencing a share of the stacks, and builds each part
++// with its own dictionary.
++func BenchmarkNewProfilesFromDictionary(b *testing.B) {
++	for _, parts := range []int{2, 10, 100} {
++		b.Run(fmt.Sprintf("parts=%d", parts), func(b *testing.B) {
++			src := newSplitSource(parts)
++			b.ReportAllocs()
++			for b.Loop() {
++				b.StopTimer()
++				pd := NewProfiles()
++				src.CopyTo(pd)
++				b.StartTimer()
++
++				for i := range parts {
++					rps := NewResourceProfilesSlice()
++					pd.ResourceProfiles().At(i).MoveTo(rps.AppendEmpty())
++					if _, err := NewProfilesFromDictionary(pd.Dictionary(), rps); err != nil {
++						b.Fatal(err)
++					}
++				}
++			}
++		})
++	}
++}
++
++// newSplitSource returns a realistic Profiles with one resource profile per
++// part, whose samples reference every parts-th stack.
++func newSplitSource(parts int) Profiles {
++	pd := NewProfiles()
++	fillRealisticProfile(pd.Dictionary(), realisticSizes(1.0), 0.9, 0)
++	profs := make([]Profile, parts)
++	for i := range profs {
++		profs[i] = pd.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++	}
++	for i := 1; i < pd.Dictionary().StackTable().Len(); i++ {
++		profs[i%parts].Samples().AppendEmpty().SetStackIndex(int32(i))
++	}
++	return pd
++}
+diff --git a/pdata/pprofile/dictionary_merge_index.go b/pdata/pprofile/dictionary_merge_index.go
+index 78d57e1..7b8c25b 100644
+--- a/pdata/pprofile/dictionary_merge_index.go
++++ b/pdata/pprofile/dictionary_merge_index.go
+@@ -135,10 +135,14 @@ func hashStack(st Stack) uint64 {
+ }
+ 
+ func hashAttribute(a KeyValueAndUnit) uint64 {
++	return hashAttributeFields(a.KeyStrindex(), a.UnitStrindex(), a.Value())
++}
++
++func hashAttributeFields(key, unit int32, value pcommon.Value) uint64 {
+ 	h := fnvOffset64
+-	h = mixU64(h, uint64(uint32(a.KeyStrindex())))
+-	h = mixU64(h, uint64(uint32(a.UnitStrindex())))
+-	h = hashValue(h, a.Value())
++	h = mixU64(h, uint64(uint32(key)))
++	h = mixU64(h, uint64(uint32(unit)))
++	h = hashValue(h, value)
+ 	return h
+ }
+ 
+@@ -170,6 +174,28 @@ type mergeIndex struct {
+ 	stacks     map[uint64][]int32
+ 	attributes map[uint64][]int32
+ 	links      map[uint64][]int32
++
++	// Source index to destination index for the merge in progress, so each
++	// referenced source entry is translated and copied at most once. Sized on
++	// first use; -1 marks an entry not translated yet.
++	// appendOnly skips deduplication: each translated entry is appended.
++	// Only valid when translating from a single source dictionary into a new
++	// one, where the index memos already copy each source entry once.
++	appendOnly bool
++
++	attributeIdx indexMemo
++	functionIdx  indexMemo
++	mappingIdx   indexMemo
++	locationIdx  indexMemo
++	stackIdx     indexMemo
++
++	// Scratch values an entry is copied into and translated in before being
++	// deduplicated into the destination. One per type is enough because a
++	// translation never recurses into another entry of the same type.
++	functionScratch *Function
++	mappingScratch  *Mapping
++	locationScratch *Location
++	stackScratch    *Stack
+ }
+ 
+ func newMergeIndex(dst ProfilesDictionary) *mergeIndex {
+@@ -240,7 +266,10 @@ func (mi *mergeIndex) setString(table pcommon.StringSlice, val string) (int32, e
+ }
+ 
+ func (mi *mergeIndex) setFunction(table FunctionSlice, fn Function) (int32, error) {
+-	h := hashFunction(fn)
++	var h uint64
++	if !mi.appendOnly {
++		h = hashFunction(fn)
++	}
+ 	for _, idx := range mi.functions[h] {
+ 		if table.At(int(idx)).Equal(fn) {
+ 			return idx, nil
+@@ -251,12 +280,17 @@ func (mi *mergeIndex) setFunction(table FunctionSlice, fn Function) (int32, erro
+ 	}
+ 	fn.CopyTo(table.AppendEmpty())
+ 	idx := int32(table.Len() - 1)
+-	mi.functions[h] = append(mi.functions[h], idx)
++	if !mi.appendOnly {
++		mi.functions[h] = append(mi.functions[h], idx)
++	}
+ 	return idx, nil
+ }
+ 
+ func (mi *mergeIndex) setMapping(table MappingSlice, ma Mapping) (int32, error) {
+-	h := hashMapping(ma)
++	var h uint64
++	if !mi.appendOnly {
++		h = hashMapping(ma)
++	}
+ 	for _, idx := range mi.mappings[h] {
+ 		if table.At(int(idx)).Equal(ma) {
+ 			return idx, nil
+@@ -267,12 +301,17 @@ func (mi *mergeIndex) setMapping(table MappingSlice, ma Mapping) (int32, error)
+ 	}
+ 	ma.CopyTo(table.AppendEmpty())
+ 	idx := int32(table.Len() - 1)
+-	mi.mappings[h] = append(mi.mappings[h], idx)
++	if !mi.appendOnly {
++		mi.mappings[h] = append(mi.mappings[h], idx)
++	}
+ 	return idx, nil
+ }
+ 
+ func (mi *mergeIndex) setLocation(table LocationSlice, loc Location) (int32, error) {
+-	h := hashLocation(loc)
++	var h uint64
++	if !mi.appendOnly {
++		h = hashLocation(loc)
++	}
+ 	for _, idx := range mi.locations[h] {
+ 		if table.At(int(idx)).Equal(loc) {
+ 			return idx, nil
+@@ -283,12 +322,17 @@ func (mi *mergeIndex) setLocation(table LocationSlice, loc Location) (int32, err
+ 	}
+ 	loc.CopyTo(table.AppendEmpty())
+ 	idx := int32(table.Len() - 1)
+-	mi.locations[h] = append(mi.locations[h], idx)
++	if !mi.appendOnly {
++		mi.locations[h] = append(mi.locations[h], idx)
++	}
+ 	return idx, nil
+ }
+ 
+ func (mi *mergeIndex) setStack(table StackSlice, st Stack) (int32, error) {
+-	h := hashStack(st)
++	var h uint64
++	if !mi.appendOnly {
++		h = hashStack(st)
++	}
+ 	for _, idx := range mi.stacks[h] {
+ 		if table.At(int(idx)).Equal(st) {
+ 			return idx, nil
+@@ -299,23 +343,40 @@ func (mi *mergeIndex) setStack(table StackSlice, st Stack) (int32, error) {
+ 	}
+ 	st.CopyTo(table.AppendEmpty())
+ 	idx := int32(table.Len() - 1)
+-	mi.stacks[h] = append(mi.stacks[h], idx)
++	if !mi.appendOnly {
++		mi.stacks[h] = append(mi.stacks[h], idx)
++	}
+ 	return idx, nil
+ }
+ 
+ func (mi *mergeIndex) setAttribute(table KeyValueAndUnitSlice, attr KeyValueAndUnit) (int32, error) {
+-	h := hashAttribute(attr)
++	return mi.setAttributeFields(table, attr.KeyStrindex(), attr.UnitStrindex(), attr.Value())
++}
++
++// setAttributeFields is setAttribute for an attribute given by its fields, so
++// callers can translate the key and unit without copying the value first.
++func (mi *mergeIndex) setAttributeFields(table KeyValueAndUnitSlice, key, unit int32, value pcommon.Value) (int32, error) {
++	var h uint64
++	if !mi.appendOnly {
++		h = hashAttributeFields(key, unit, value)
++	}
+ 	for _, idx := range mi.attributes[h] {
+-		if table.At(int(idx)).Equal(attr) {
++		e := table.At(int(idx))
++		if e.KeyStrindex() == key && e.UnitStrindex() == unit && e.Value().Equal(value) {
+ 			return idx, nil
+ 		}
+ 	}
+ 	if table.Len() >= mi.maxTableLen {
+ 		return 0, errTooManyAttributeTableEntries
+ 	}
+-	attr.CopyTo(table.AppendEmpty())
++	e := table.AppendEmpty()
++	e.SetKeyStrindex(key)
++	e.SetUnitStrindex(unit)
++	value.CopyTo(e.Value())
+ 	idx := int32(table.Len() - 1)
+-	mi.attributes[h] = append(mi.attributes[h], idx)
++	if !mi.appendOnly {
++		mi.attributes[h] = append(mi.attributes[h], idx)
++	}
+ 	return idx, nil
+ }
+ 
+@@ -334,3 +395,180 @@ func (mi *mergeIndex) setLink(table LinkSlice, li Link) (int32, error) {
+ 	mi.links[h] = append(mi.links[h], idx)
+ 	return idx, nil
+ }
++
++// newSplitIndex returns a mergeIndex for translating part of a single source
++// dictionary into a new dst holding only the index 0 empty entries: index
++// memos are sparse, and entries are appended without deduplication.
++func newSplitIndex(dst ProfilesDictionary) *mergeIndex {
++	mi := newMergeIndex(dst)
++	mi.appendOnly = true
++	for _, memo := range []*indexMemo{&mi.attributeIdx, &mi.functionIdx, &mi.mappingIdx, &mi.locationIdx, &mi.stackIdx} {
++		memo.sparse = true
++	}
++	return mi
++}
++
++// indexMemo maps the source indices of one dictionary table to destination
++// indices. A dense memo is a slice sized to the source table, suited to merging
++// most of a dictionary; a sparse memo is a map, suited to translating a few
++// entries of a large dictionary, such as when splitting it.
++type indexMemo struct {
++	sparse bool
++	dense  []int32
++	m      map[int32]int32
++}
++
++// get returns the destination index of source index i of a table of length n.
++func (memo *indexMemo) get(n int, i int32) (int32, bool) {
++	if memo.sparse {
++		v, ok := memo.m[i]
++		return v, ok
++	}
++	if len(memo.dense) != n {
++		memo.dense = make([]int32, n)
++		for j := range memo.dense {
++			memo.dense[j] = -1
++		}
++	}
++	v := memo.dense[i]
++	return v, v >= 0
++}
++
++// set records the destination index of source index i. get must have been
++// called for i first.
++func (memo *indexMemo) set(i, v int32) {
++	if memo.sparse {
++		if memo.m == nil {
++			memo.m = make(map[int32]int32)
++		}
++		memo.m[i] = v
++		return
++	}
++	memo.dense[i] = v
++}
++
++// attribute returns the destination index of source attribute i. On first use
++// it copies the attribute, with its own references translated, into dst.
++func (mi *mergeIndex) attribute(src, dst ProfilesDictionary, i int32) (int32, error) {
++	if mi.appendOnly && i == 0 {
++		return 0, nil
++	}
++	if idx, ok := mi.attributeIdx.get(src.AttributeTable().Len(), i); ok {
++		return idx, nil
++	}
++	attr := src.AttributeTable().At(int(i))
++	key, unit, err := attr.translateStrings(src, dst, mi)
++	if err != nil {
++		return 0, err
++	}
++	idx, err := mi.setAttributeFields(dst.AttributeTable(), key, unit, attr.Value())
++	if err != nil {
++		return 0, err
++	}
++	mi.attributeIdx.set(i, idx)
++	return idx, nil
++}
++
++// function returns the destination index of source function i. On first use
++// it copies the function, with its own references translated, into dst.
++func (mi *mergeIndex) function(src, dst ProfilesDictionary, i int32) (int32, error) {
++	if mi.appendOnly && i == 0 {
++		return 0, nil
++	}
++	if idx, ok := mi.functionIdx.get(src.FunctionTable().Len(), i); ok {
++		return idx, nil
++	}
++	if mi.functionScratch == nil {
++		v := NewFunction()
++		mi.functionScratch = &v
++	}
++	fn := *mi.functionScratch
++	src.FunctionTable().At(int(i)).CopyTo(fn)
++	if err := fn.switchDictionary(src, dst, mi); err != nil {
++		return 0, err
++	}
++	idx, err := mi.setFunction(dst.FunctionTable(), fn)
++	if err != nil {
++		return 0, err
++	}
++	mi.functionIdx.set(i, idx)
++	return idx, nil
++}
++
++// mapping returns the destination index of source mapping i. On first use it
++// copies the mapping, with its own references translated, into dst.
++func (mi *mergeIndex) mapping(src, dst ProfilesDictionary, i int32) (int32, error) {
++	if mi.appendOnly && i == 0 {
++		return 0, nil
++	}
++	if idx, ok := mi.mappingIdx.get(src.MappingTable().Len(), i); ok {
++		return idx, nil
++	}
++	if mi.mappingScratch == nil {
++		v := NewMapping()
++		mi.mappingScratch = &v
++	}
++	ma := *mi.mappingScratch
++	src.MappingTable().At(int(i)).CopyTo(ma)
++	if err := ma.switchDictionary(src, dst, mi); err != nil {
++		return 0, err
++	}
++	idx, err := mi.setMapping(dst.MappingTable(), ma)
++	if err != nil {
++		return 0, err
++	}
++	mi.mappingIdx.set(i, idx)
++	return idx, nil
++}
++
++// location returns the destination index of source location i. On first use
++// it copies the location, with its own references translated, into dst.
++func (mi *mergeIndex) location(src, dst ProfilesDictionary, i int32) (int32, error) {
++	if mi.appendOnly && i == 0 {
++		return 0, nil
++	}
++	if idx, ok := mi.locationIdx.get(src.LocationTable().Len(), i); ok {
++		return idx, nil
++	}
++	if mi.locationScratch == nil {
++		v := NewLocation()
++		mi.locationScratch = &v
++	}
++	loc := *mi.locationScratch
++	src.LocationTable().At(int(i)).CopyTo(loc)
++	if err := loc.switchDictionary(src, dst, mi); err != nil {
++		return 0, err
++	}
++	idx, err := mi.setLocation(dst.LocationTable(), loc)
++	if err != nil {
++		return 0, err
++	}
++	mi.locationIdx.set(i, idx)
++	return idx, nil
++}
++
++// stack returns the destination index of source stack i. On first use it
++// copies the stack, with its own references translated, into dst.
++func (mi *mergeIndex) stack(src, dst ProfilesDictionary, i int32) (int32, error) {
++	if mi.appendOnly && i == 0 {
++		return 0, nil
++	}
++	if idx, ok := mi.stackIdx.get(src.StackTable().Len(), i); ok {
++		return idx, nil
++	}
++	if mi.stackScratch == nil {
++		v := NewStack()
++		mi.stackScratch = &v
++	}
++	st := *mi.stackScratch
++	src.StackTable().At(int(i)).CopyTo(st)
++	if err := st.switchDictionary(src, dst, mi); err != nil {
++		return 0, err
++	}
++	idx, err := mi.setStack(dst.StackTable(), st)
++	if err != nil {
++		return 0, err
++	}
++	mi.stackIdx.set(i, idx)
++	return idx, nil
++}
+diff --git a/pdata/pprofile/keyvalueandunit.go b/pdata/pprofile/keyvalueandunit.go
+index a4f2d7a..02e6e82 100644
+--- a/pdata/pprofile/keyvalueandunit.go
++++ b/pdata/pprofile/keyvalueandunit.go
+@@ -16,29 +16,41 @@ func (ms KeyValueAndUnit) Equal(val KeyValueAndUnit) bool {
+ // switchDictionary updates the KeyValueAndUnit, switching its indices from one
+ // dictionary to another.
+ func (ms KeyValueAndUnit) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex) error {
+-	if ms.KeyStrindex() > 0 {
+-		if src.StringTable().Len() <= int(ms.KeyStrindex()) {
+-			return fmt.Errorf("invalid key index %d", ms.KeyStrindex())
++	key, unit, err := ms.translateStrings(src, dst, mi)
++	if err != nil {
++		return err
++	}
++	ms.SetKeyStrindex(key)
++	ms.SetUnitStrindex(unit)
++	return nil
++}
++
++// translateStrings returns the destination key and unit string indices of the
++// KeyValueAndUnit, adding the strings to dst as needed, without modifying it.
++func (ms KeyValueAndUnit) translateStrings(src, dst ProfilesDictionary, mi *mergeIndex) (key, unit int32, err error) {
++	key, unit = ms.KeyStrindex(), ms.UnitStrindex()
++
++	if key > 0 {
++		if src.StringTable().Len() <= int(key) {
++			return 0, 0, fmt.Errorf("invalid key index %d", key)
+ 		}
+ 
+-		idx, err := mi.setString(dst.StringTable(), src.StringTable().At(int(ms.KeyStrindex())))
++		key, err = mi.setString(dst.StringTable(), src.StringTable().At(int(key)))
+ 		if err != nil {
+-			return fmt.Errorf("couldn't set key: %w", err)
++			return 0, 0, fmt.Errorf("couldn't set key: %w", err)
+ 		}
+-		ms.SetKeyStrindex(idx)
+ 	}
+ 
+-	if ms.UnitStrindex() > 0 {
+-		if src.StringTable().Len() <= int(ms.UnitStrindex()) {
+-			return fmt.Errorf("invalid unit index %d", ms.UnitStrindex())
++	if unit > 0 {
++		if src.StringTable().Len() <= int(unit) {
++			return 0, 0, fmt.Errorf("invalid unit index %d", unit)
+ 		}
+ 
+-		idx, err := mi.setString(dst.StringTable(), src.StringTable().At(int(ms.UnitStrindex())))
++		unit, err = mi.setString(dst.StringTable(), src.StringTable().At(int(unit)))
+ 		if err != nil {
+-			return fmt.Errorf("couldn't set unit: %w", err)
++			return 0, 0, fmt.Errorf("couldn't set unit: %w", err)
+ 		}
+-		ms.SetUnitStrindex(idx)
+ 	}
+ 
+-	return nil
++	return key, unit, nil
+ }
+diff --git a/pdata/pprofile/line.go b/pdata/pprofile/line.go
+index 5be986a..29e775b 100644
+--- a/pdata/pprofile/line.go
++++ b/pdata/pprofile/line.go
+@@ -35,8 +35,7 @@ func (l Line) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex) erro
+ 			return fmt.Errorf("invalid function index %d", l.FunctionIndex())
+ 		}
+ 
+-		fn := src.FunctionTable().At(int(l.FunctionIndex()))
+-		idx, err := mi.setFunction(dst.FunctionTable(), fn)
++		idx, err := mi.function(src, dst, l.FunctionIndex())
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set function: %w", err)
+ 		}
+diff --git a/pdata/pprofile/location.go b/pdata/pprofile/location.go
+index 14dbefd..ab024a4 100644
+--- a/pdata/pprofile/location.go
++++ b/pdata/pprofile/location.go
+@@ -21,8 +21,7 @@ func (ms Location) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex)
+ 			return fmt.Errorf("invalid mapping index %d", ms.MappingIndex())
+ 		}
+ 
+-		mapping := src.MappingTable().At(int(ms.MappingIndex()))
+-		idx, err := mi.setMapping(dst.MappingTable(), mapping)
++		idx, err := mi.mapping(src, dst, ms.MappingIndex())
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set mapping: %w", err)
+ 		}
+@@ -34,8 +33,7 @@ func (ms Location) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex)
+ 			return fmt.Errorf("invalid attribute index %d", v)
+ 		}
+ 
+-		attr := src.AttributeTable().At(int(v))
+-		idx, err := mi.setAttribute(dst.AttributeTable(), attr)
++		idx, err := mi.attribute(src, dst, v)
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set attribute %d: %w", i, err)
+ 		}
+diff --git a/pdata/pprofile/mapping.go b/pdata/pprofile/mapping.go
+index 8293651..eb9b1cf 100644
+--- a/pdata/pprofile/mapping.go
++++ b/pdata/pprofile/mapping.go
+@@ -34,8 +34,7 @@ func (ms Mapping) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex)
+ 			return fmt.Errorf("invalid attribute index %d", v)
+ 		}
+ 
+-		attr := src.AttributeTable().At(int(v))
+-		idx, err := mi.setAttribute(dst.AttributeTable(), attr)
++		idx, err := mi.attribute(src, dst, v)
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set attribute %d: %w", i, err)
+ 		}
+diff --git a/pdata/pprofile/profile.go b/pdata/pprofile/profile.go
+index 1a07a05..11929ce 100644
+--- a/pdata/pprofile/profile.go
++++ b/pdata/pprofile/profile.go
+@@ -15,8 +15,7 @@ func (ms Profile) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex)
+ 			return fmt.Errorf("invalid attribute index %d", v)
+ 		}
+ 
+-		attr := src.AttributeTable().At(int(v))
+-		idx, err := mi.setAttribute(dst.AttributeTable(), attr)
++		idx, err := mi.attribute(src, dst, v)
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set attribute %d: %w", i, err)
+ 		}
+diff --git a/pdata/pprofile/profile_test.go b/pdata/pprofile/profile_test.go
+index d2df2ae..d46a7d5 100644
+--- a/pdata/pprofile/profile_test.go
++++ b/pdata/pprofile/profile_test.go
+@@ -303,11 +303,11 @@ func TestProfileSwitchDictionary(t *testing.T) {
+ 
+ 				// Order of entries depend on the order of
+ 				// processing in switchDictionary()
+-				p.SampleType().SetTypeStrindex(3)
+-				p.SampleType().SetUnitStrindex(4)
++				p.SampleType().SetTypeStrindex(5)
++				p.SampleType().SetUnitStrindex(6)
+ 
+-				p.PeriodType().SetTypeStrindex(1)
+-				p.PeriodType().SetUnitStrindex(2)
++				p.PeriodType().SetTypeStrindex(3)
++				p.PeriodType().SetUnitStrindex(4)
+ 
+ 				return p
+ 			}(),
+@@ -322,17 +322,21 @@ func TestProfileSwitchDictionary(t *testing.T) {
+ 				d.AttributeTable().AppendEmpty()
+ 				d.StackTable().AppendEmpty()
+ 
++				// The attribute's key and unit are translated into
++				// this dictionary's string table along with it.
+ 				a := d.AttributeTable().AppendEmpty()
+-				a.SetKeyStrindex(7)
+-				a.SetUnitStrindex(8)
++				a.SetKeyStrindex(1)
++				a.SetUnitStrindex(2)
+ 				a.Value().SetStr("AnyValue")
+ 
+ 				// Order of entries depend on the order of
+ 				// processing in switchDictionary()
+-				d.StringTable().Append("period-type") // 1
+-				d.StringTable().Append("period-unit") // 2
+-				d.StringTable().Append("sample-type") // 3
+-				d.StringTable().Append("sample-unit") // 4
++				d.StringTable().Append("attribute-key")  // 1
++				d.StringTable().Append("attribute-unit") // 2
++				d.StringTable().Append("period-type")    // 3
++				d.StringTable().Append("period-unit")    // 4
++				d.StringTable().Append("sample-type")    // 5
++				d.StringTable().Append("sample-unit")    // 6
+ 				return d
+ 			}(),
+ 		},
+diff --git a/pdata/pprofile/profiles.go b/pdata/pprofile/profiles.go
+index 056c0dd..5ba816f 100644
+--- a/pdata/pprofile/profiles.go
++++ b/pdata/pprofile/profiles.go
+@@ -3,7 +3,12 @@
+ 
+ package pprofile // import "go.opentelemetry.io/collector/pdata/pprofile"
+ 
+-import "fmt"
++import (
++	"errors"
++	"fmt"
++
++	"go.opentelemetry.io/collector/pdata/pcommon"
++)
+ 
+ // MarkReadOnly marks the ResourceProfiles as shared so that no further modifications can be done on it.
+ func (ms Profiles) MarkReadOnly() {
+@@ -35,33 +40,11 @@ func (ms Profiles) SampleCount() int {
+ // switchDictionary updates the Profiles, switching its indices from one
+ // dictionary to another.
+ func (ms Profiles) switchDictionary(src, dst ProfilesDictionary) error {
++	if err := validateDictionary(src); err != nil {
++		return err
++	}
+ 	mi := newMergeIndex(dst)
+ 
+-	for i, v := range ms.Dictionary().AttributeTable().All() {
+-		if err := v.switchDictionary(src, dst, mi); err != nil {
+-			return fmt.Errorf("couldn't switch attribute %d: %w", i, err)
+-		}
+-	}
+-	for i, v := range ms.Dictionary().FunctionTable().All() {
+-		if err := v.switchDictionary(src, dst, mi); err != nil {
+-			return fmt.Errorf("couldn't switch function %d: %w", i, err)
+-		}
+-	}
+-	for i, v := range ms.Dictionary().MappingTable().All() {
+-		if err := v.switchDictionary(src, dst, mi); err != nil {
+-			return fmt.Errorf("couldn't switch mapping %d: %w", i, err)
+-		}
+-	}
+-	for i, v := range ms.Dictionary().LocationTable().All() {
+-		if err := v.switchDictionary(src, dst, mi); err != nil {
+-			return fmt.Errorf("couldn't switch location %d: %w", i, err)
+-		}
+-	}
+-	for i, v := range ms.Dictionary().StackTable().All() {
+-		if err := v.switchDictionary(src, dst, mi); err != nil {
+-			return fmt.Errorf("couldn't switch stack %d: %w", i, err)
+-		}
+-	}
+ 	for i, v := range ms.ResourceProfiles().All() {
+ 		if err := v.switchDictionary(src, dst, mi); err != nil {
+ 			return fmt.Errorf("error switching dictionary for resource profile %d: %w", i, err)
+@@ -83,3 +66,64 @@ func (ms Profiles) ProfileCount() int {
+ 	}
+ 	return profileCount
+ }
++
++// validateDictionary checks every index stored in the dictionary entries,
++// including entries no profile references. Only referenced entries are copied
++// by switchDictionary, so this keeps MergeTo rejecting the same invalid
++// dictionaries as before without copying anything.
++func validateDictionary(d ProfilesDictionary) error {
++	strs, attrs := d.StringTable().Len(), d.AttributeTable().Len()
++	checkStr := func(idx int32, name string) error {
++		if idx > 0 && strs <= int(idx) {
++			return fmt.Errorf("invalid %s index %d", name, idx)
++		}
++		return nil
++	}
++	checkAttrs := func(indices pcommon.Int32Slice) error {
++		for _, v := range indices.All() {
++			if v < 0 || attrs <= int(v) {
++				return fmt.Errorf("invalid attribute index %d", v)
++			}
++		}
++		return nil
++	}
++
++	for i, a := range d.AttributeTable().All() {
++		if err := errors.Join(checkStr(a.KeyStrindex(), "key"), checkStr(a.UnitStrindex(), "unit")); err != nil {
++			return fmt.Errorf("couldn't switch attribute %d: %w", i, err)
++		}
++	}
++	for i, fn := range d.FunctionTable().All() {
++		if err := errors.Join(checkStr(fn.NameStrindex(), "name"), checkStr(fn.SystemNameStrindex(), "system name"), checkStr(fn.FilenameStrindex(), "filename")); err != nil {
++			return fmt.Errorf("couldn't switch function %d: %w", i, err)
++		}
++	}
++	for i, ma := range d.MappingTable().All() {
++		if err := errors.Join(checkStr(ma.FilenameStrindex(), "filename"), checkAttrs(ma.AttributeIndices())); err != nil {
++			return fmt.Errorf("couldn't switch mapping %d: %w", i, err)
++		}
++	}
++	for i, loc := range d.LocationTable().All() {
++		var err error
++		if idx := loc.MappingIndex(); idx > 0 && d.MappingTable().Len() <= int(idx) {
++			err = fmt.Errorf("invalid mapping index %d", idx)
++		}
++		err = errors.Join(err, checkAttrs(loc.AttributeIndices()))
++		for j, l := range loc.Lines().All() {
++			if idx := l.FunctionIndex(); idx > 0 && d.FunctionTable().Len() <= int(idx) {
++				err = errors.Join(err, fmt.Errorf("couldn't switch dictionary for line %d: invalid function index %d", j, idx))
++			}
++		}
++		if err != nil {
++			return fmt.Errorf("couldn't switch location %d: %w", i, err)
++		}
++	}
++	for i, st := range d.StackTable().All() {
++		for _, v := range st.LocationIndices().All() {
++			if v < 0 || d.LocationTable().Len() <= int(v) {
++				return fmt.Errorf("couldn't switch stack %d: invalid location index %d", i, v)
++			}
++		}
++	}
++	return nil
++}
+diff --git a/pdata/pprofile/profiles_from_dictionary.go b/pdata/pprofile/profiles_from_dictionary.go
+new file mode 100644
+index 0000000..883c092
+--- /dev/null
++++ b/pdata/pprofile/profiles_from_dictionary.go
+@@ -0,0 +1,34 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package pprofile // import "go.opentelemetry.io/collector/pdata/pprofile"
++
++import "fmt"
++
++// NewProfilesFromDictionary moves rps, whose indices refer to dict, into a new
++// Profiles with its own dictionary. The new dictionary only holds the entries
++// rps references, plus the empty entry at index 0 of every table, so it is
++// suited to splitting Profiles into parts that each carry only what they use.
++//
++// dict is not modified. If an error is returned, rps may have been partially
++// translated and must not be used.
++func NewProfilesFromDictionary(dict ProfilesDictionary, rps ResourceProfilesSlice) (Profiles, error) {
++	pd := NewProfiles()
++	dst := pd.Dictionary()
++	dst.StringTable().Append("")
++	dst.AttributeTable().AppendEmpty()
++	dst.StackTable().AppendEmpty()
++	dst.LocationTable().AppendEmpty()
++	dst.FunctionTable().AppendEmpty()
++	dst.MappingTable().AppendEmpty()
++	dst.LinkTable().AppendEmpty()
++
++	mi := newSplitIndex(dst)
++	for i, rp := range rps.All() {
++		if err := rp.switchDictionary(dict, dst, mi); err != nil {
++			return Profiles{}, fmt.Errorf("error switching dictionary for resource profile %d: %w", i, err)
++		}
++	}
++	rps.MoveAndAppendTo(pd.ResourceProfiles())
++	return pd, nil
++}
+diff --git a/pdata/pprofile/profiles_from_dictionary_test.go b/pdata/pprofile/profiles_from_dictionary_test.go
+new file mode 100644
+index 0000000..05566d0
+--- /dev/null
++++ b/pdata/pprofile/profiles_from_dictionary_test.go
+@@ -0,0 +1,99 @@
++// Copyright The OpenTelemetry Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package pprofile
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// addTenantProfile appends a resource profile to src whose profile references
++// a chain of dictionary entries (attribute, stack, location, mapping, function
++// and their strings) that belong to name only.
++func addTenantProfile(src Profiles, name string) {
++	d := src.Dictionary()
++	str := func(v string) int32 {
++		d.StringTable().Append(v)
++		return int32(d.StringTable().Len() - 1)
++	}
++	attrIdx := int32(d.AttributeTable().Len())
++	attr := d.AttributeTable().AppendEmpty()
++	attr.SetKeyStrindex(str(name + "-key"))
++	attr.Value().SetStr(name + "-value")
++	fnIdx := int32(d.FunctionTable().Len())
++	d.FunctionTable().AppendEmpty().SetNameStrindex(str(name + "-function"))
++	maIdx := int32(d.MappingTable().Len())
++	d.MappingTable().AppendEmpty().SetFilenameStrindex(str(name + "-file"))
++	locIdx := int32(d.LocationTable().Len())
++	loc := d.LocationTable().AppendEmpty()
++	loc.SetMappingIndex(maIdx)
++	loc.Lines().AppendEmpty().SetFunctionIndex(fnIdx)
++	loc.AttributeIndices().Append(attrIdx)
++	stIdx := int32(d.StackTable().Len())
++	d.StackTable().AppendEmpty().LocationIndices().Append(locIdx)
++
++	prof := src.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++	prof.AttributeIndices().Append(attrIdx)
++	prof.Samples().AppendEmpty().SetStackIndex(stIdx)
++}
++
++func TestNewProfilesFromDictionary(t *testing.T) {
++	src := newConformantProfiles()
++	addTenantProfile(src, "a")
++	addTenantProfile(src, "b")
++	before := NewProfilesDictionary()
++	src.Dictionary().CopyTo(before)
++
++	for i, name := range []string{"a", "b"} {
++		rps := NewResourceProfilesSlice()
++		src.ResourceProfiles().At(i).CopyTo(rps.AppendEmpty())
++
++		got, err := NewProfilesFromDictionary(src.Dictionary(), rps)
++		require.NoError(t, err)
++		assert.Equal(t, 0, rps.Len(), "resource profiles must be moved")
++
++		// The index 0 empty entries plus exactly this tenant's entries.
++		d := got.Dictionary()
++		assert.ElementsMatch(t, []string{"", name + "-key", name + "-file", name + "-function"}, d.StringTable().AsRaw())
++		for _, n := range []int{d.AttributeTable().Len(), d.StackTable().Len(), d.LocationTable().Len(), d.FunctionTable().Len(), d.MappingTable().Len()} {
++			assert.Equal(t, 2, n)
++		}
++		assert.Equal(t, 1, d.LinkTable().Len())
++
++		// References resolve to this tenant's values.
++		prof := got.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0)
++		attr := d.AttributeTable().At(int(prof.AttributeIndices().At(0)))
++		assert.Equal(t, name+"-key", d.StringTable().At(int(attr.KeyStrindex())))
++		assert.Equal(t, name+"-value", attr.Value().Str())
++		loc := d.LocationTable().At(int(d.StackTable().At(int(prof.Samples().At(0).StackIndex())).LocationIndices().At(0)))
++		assert.Equal(t, name+"-file", d.StringTable().At(int(d.MappingTable().At(int(loc.MappingIndex())).FilenameStrindex())))
++		assert.Equal(t, name+"-function", d.StringTable().At(int(d.FunctionTable().At(int(loc.Lines().At(0).FunctionIndex())).NameStrindex())))
++		assert.Equal(t, prof.AttributeIndices().At(0), loc.AttributeIndices().At(0), "shared attribute must be deduplicated")
++	}
++
++	assert.Equal(t, before.orig, src.Dictionary().orig, "source dictionary must not be modified")
++}
++
++func TestNewProfilesFromDictionary_Empty(t *testing.T) {
++	src := newConformantProfiles()
++	addTenantProfile(src, "a")
++
++	got, err := NewProfilesFromDictionary(src.Dictionary(), NewResourceProfilesSlice())
++	require.NoError(t, err)
++	assert.Equal(t, 0, got.ResourceProfiles().Len())
++	assert.Equal(t, []string{""}, got.Dictionary().StringTable().AsRaw())
++	assert.Equal(t, 1, got.Dictionary().AttributeTable().Len())
++	assert.Equal(t, 1, got.Dictionary().StackTable().Len())
++}
++
++func TestNewProfilesFromDictionary_InvalidIndex(t *testing.T) {
++	src := newConformantProfiles()
++	rps := NewResourceProfilesSlice()
++	rps.AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty().Samples().AppendEmpty().SetStackIndex(99)
++
++	_, err := NewProfilesFromDictionary(src.Dictionary(), rps)
++	require.ErrorContains(t, err, "invalid stack index 99")
++}
+diff --git a/pdata/pprofile/profiles_merge_test.go b/pdata/pprofile/profiles_merge_test.go
+index 67c2722..128f284 100644
+--- a/pdata/pprofile/profiles_merge_test.go
++++ b/pdata/pprofile/profiles_merge_test.go
+@@ -1167,3 +1167,78 @@ func assertChain(t *testing.T, d ProfilesDictionary, got Profile, prefix string)
+ 	assert.Equal(t, prefix+"function", d.StringTable().At(int(d.FunctionTable().At(int(fnIdx)).NameStrindex())))
+ }
+ 
++// TestProfilesMergeTo_OnlyReferencedEntries checks that MergeTo only copies the
++// dictionary entries referenced by the merged profiles, so the destination
++// carries no unreferenced (orphan) entries, and that the source dictionary is
++// left untouched.
++func TestProfilesMergeTo_OnlyReferencedEntries(t *testing.T) {
++	src := newConformantProfiles()
++	d := src.Dictionary()
++
++	// Entries no profile references, one of each kind.
++	d.StringTable().Append("unused-string")
++	d.AttributeTable().AppendEmpty().SetKeyStrindex(int32(d.StringTable().Len() - 1))
++	d.FunctionTable().AppendEmpty().SetNameStrindex(int32(d.StringTable().Len() - 1))
++	d.MappingTable().AppendEmpty().SetFilenameStrindex(int32(d.StringTable().Len() - 1))
++	unusedLoc := int32(d.LocationTable().Len())
++	d.LocationTable().AppendEmpty().Lines().AppendEmpty().SetFunctionIndex(int32(d.FunctionTable().Len() - 1))
++	d.StackTable().AppendEmpty().LocationIndices().Append(unusedLoc)
++
++	// A referenced chain: sample -> stack -> location -> {mapping, function},
++	// plus a profile attribute, each with its own strings.
++	str := func(v string) int32 {
++		d.StringTable().Append(v)
++		return int32(d.StringTable().Len() - 1)
++	}
++	fnIdx := int32(d.FunctionTable().Len())
++	d.FunctionTable().AppendEmpty().SetNameStrindex(str("used-function"))
++	maIdx := int32(d.MappingTable().Len())
++	d.MappingTable().AppendEmpty().SetFilenameStrindex(str("used-file"))
++	locIdx := int32(d.LocationTable().Len())
++	loc := d.LocationTable().AppendEmpty()
++	loc.SetMappingIndex(maIdx)
++	loc.Lines().AppendEmpty().SetFunctionIndex(fnIdx)
++	stIdx := int32(d.StackTable().Len())
++	d.StackTable().AppendEmpty().LocationIndices().Append(locIdx)
++	attrIdx := int32(d.AttributeTable().Len())
++	attr := d.AttributeTable().AppendEmpty()
++	attr.SetKeyStrindex(str("used-key"))
++	attr.Value().SetStr("used-value")
++
++	prof := newReferencingProfile(src)
++	prof.AttributeIndices().Append(attrIdx)
++	prof.Samples().AppendEmpty().SetStackIndex(stIdx)
++
++	before := NewProfilesDictionary()
++	d.CopyTo(before)
++
++	dest := newConformantProfiles()
++	require.NoError(t, src.MergeTo(dest))
++
++	assert.Equal(t, before.orig, src.Dictionary().orig, "source dictionary must not be modified")
++
++	// Index 0 placeholders plus exactly the referenced entries.
++	dd := dest.Dictionary()
++	assert.Equal(t, []string{"", "used-key", "used-file", "used-function"}, dd.StringTable().AsRaw())
++	assert.Equal(t, 2, dd.AttributeTable().Len())
++	assert.Equal(t, 2, dd.StackTable().Len())
++	assert.Equal(t, 2, dd.LocationTable().Len())
++	assert.Equal(t, 2, dd.FunctionTable().Len())
++	assert.Equal(t, 2, dd.MappingTable().Len())
++
++	// References resolve to the same values in the destination.
++	got := dest.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0)
++	gotAttr := dd.AttributeTable().At(int(got.AttributeIndices().At(0)))
++	assert.Equal(t, "used-key", dd.StringTable().At(int(gotAttr.KeyStrindex())))
++	assert.Equal(t, "used-value", gotAttr.Value().Str())
++	gotLoc := dd.LocationTable().At(int(dd.StackTable().At(int(got.Samples().At(0).StackIndex())).LocationIndices().At(0)))
++	assert.Equal(t, "used-file", dd.StringTable().At(int(dd.MappingTable().At(int(gotLoc.MappingIndex())).FilenameStrindex())))
++	assert.Equal(t, "used-function", dd.StringTable().At(int(dd.FunctionTable().At(int(gotLoc.Lines().At(0).FunctionIndex())).NameStrindex())))
++}
++
++// newReferencingProfile appends a profile to p, so that dictionary entries it
++// references are visited by MergeTo.
++func newReferencingProfile(p Profiles) Profile {
++	return p.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles().AppendEmpty()
++}
++
+diff --git a/pdata/pprofile/sample.go b/pdata/pprofile/sample.go
+index 0051936..59dc8ca 100644
+--- a/pdata/pprofile/sample.go
++++ b/pdata/pprofile/sample.go
+@@ -13,8 +13,7 @@ func (ms Sample) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex) e
+ 			return fmt.Errorf("invalid attribute index %d", v)
+ 		}
+ 
+-		attr := src.AttributeTable().At(int(v))
+-		idx, err := mi.setAttribute(dst.AttributeTable(), attr)
++		idx, err := mi.attribute(src, dst, v)
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set attribute %d: %w", i, err)
+ 		}
+@@ -38,8 +37,7 @@ func (ms Sample) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex) e
+ 			return fmt.Errorf("invalid stack index %d", ms.StackIndex())
+ 		}
+ 
+-		stack := src.StackTable().At(int(ms.StackIndex()))
+-		idx, err := mi.setStack(dst.StackTable(), stack)
++		idx, err := mi.stack(src, dst, ms.StackIndex())
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set stack: %w", err)
+ 		}
+diff --git a/pdata/pprofile/stack.go b/pdata/pprofile/stack.go
+index 182d0a6..4dc473e 100644
+--- a/pdata/pprofile/stack.go
++++ b/pdata/pprofile/stack.go
+@@ -30,8 +30,7 @@ func (ms Stack) switchDictionary(src, dst ProfilesDictionary, mi *mergeIndex) er
+ 			return fmt.Errorf("invalid location index %d", v)
+ 		}
+ 
+-		loc := src.LocationTable().At(int(v))
+-		idx, err := mi.setLocation(dst.LocationTable(), loc)
++		idx, err := mi.location(src, dst, v)
+ 		if err != nil {
+ 			return fmt.Errorf("couldn't set location %d: %w", i, err)
+ 		}
